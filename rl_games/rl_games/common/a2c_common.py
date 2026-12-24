@@ -682,9 +682,14 @@ class A2CBase(BaseAlgorithm):
         state['epoch'] = self.epoch_num
         state['frame'] = self.frame
         state['optimizer'] = self.optimizer.state_dict()
+        state['last_lr'] = self.last_lr
+        state['entropy_coef'] = self.entropy_coef
 
         if self.has_central_value:
             state['assymetric_vf_nets'] = self.central_value_net.state_dict()
+            critic = self.central_value_net
+            state['critic_training'] = dict(optimizer=critic.optimizer.state_dict(), lr=critic.lr,
+                                            epoch=critic.epoch_num, frame=critic.frame)
 
         # This is actually the best reward ever achieved. last_mean_rewards is perhaps not the best variable name
         # We save it to the checkpoint to prevent overriding the "best ever" checkpoint upon experiment restart
@@ -702,6 +707,10 @@ class A2CBase(BaseAlgorithm):
         if self.intr_reward_model is not None:
             state['intr_reward_model'] = self.intr_reward_model.state_dict()
         
+        # Lab restarts the simulator. Rollout tensors belong to a different scene.
+        if self.config.get('fresh_episodes_on_resume', False):
+            return state
+
         state['rnn_states'] = self.rnn_states
         state['dones'] = self.dones
         state['obs'] = self.obs
@@ -722,7 +731,12 @@ class A2CBase(BaseAlgorithm):
             self.central_value_net.load_state_dict(weights['assymetric_vf_nets'])
 
         self.optimizer.load_state_dict(weights['optimizer'])
-        self.last_lr = weights['optimizer']['param_groups'][0]['lr']
+        self.last_lr = weights.get('last_lr', self.optimizer.param_groups[0]['lr'])
+        self.entropy_coef = weights.get('entropy_coef', self.entropy_coef)
+        if self.has_central_value and 'critic_training' in weights:
+            critic, saved = self.central_value_net, weights['critic_training']
+            critic.optimizer.load_state_dict(saved['optimizer'])
+            critic.lr, critic.epoch_num, critic.frame = saved['lr'], saved['epoch'], saved['frame']
 
         self.last_mean_rewards = weights.get('last_mean_rewards', -1000000000)
 
@@ -742,17 +756,13 @@ class A2CBase(BaseAlgorithm):
             env_state = weights.get('env_state', None)
             self.vec_env.set_env_state(env_state)
 
-        # Skip loading if the shapes don't match
-        SKIP = "current_rewards" not in weights or weights["current_rewards"].shape[0] != self.num_actors
-        if SKIP:
-            print("Skipping loading of many things in a2c_common.set_full_state_weights because the shapes don't match")
-            print(f"self.num_actors = {self.num_actors}, weights['current_rewards'].shape = {weights['current_rewards'].shape if 'current_rewards' in weights else 'not in weights'}")
-
-        for key in ['rnn_states', 'dones', 'obs', 'current_rewards', 'current_shaped_rewards', 'current_lengths']:
-            if key in weights:
-                if not SKIP:
+        if self.config.get("fresh_episodes_on_resume", False):
+            self.obs = self.rnn_states = self.current_rewards = None
+        elif "current_rewards" in weights and weights["current_rewards"].shape[0] == self.num_actors:
+            for key in ("rnn_states", "dones", "obs", "current_rewards", "current_shaped_rewards", "current_lengths"):
+                if key in weights:
                     setattr(self, key, weights[key])
-        
+
         if self.intr_reward_model is not None:
             if 'intr_reward_model' in weights:
                 self.intr_reward_model.load_state_dict(weights['intr_reward_model'])
@@ -1532,7 +1542,15 @@ class ContinuousA2CBase(A2CBase):
             self.central_value_net.update_dataset(dataset_dict)
 
     def train(self):
+        from rl_games.common.checkpointing import StopRequest
+
+        interval = self.config.get("save_interval_seconds")
+        with StopRequest(enabled=interval is not None) as stop:
+            return self._train_loop(stop, interval)
+
+    def _train_loop(self, stop, interval):
         self.init_tensors()
+        last_save = time.monotonic()
         start_time = time.time()
         total_time = 0
         rep_count = 0
@@ -1644,15 +1662,6 @@ class ContinuousA2CBase(A2CBase):
 
                     checkpoint_name = self.config['name'] + '_ep_' + str(epoch_num) + '_rew_' + str(mean_rewards[0])
 
-                    if self.save_freq > 0:
-                        if int(math.sqrt(epoch_num // self.save_freq)) ** 2 == epoch_num // self.save_freq and epoch_num % self.save_freq == 0:
-                            self.save(os.path.join(self.nn_dir, 'last_' + checkpoint_name), all_state_dict)
-                        if epoch_num % 200 == 0:    
-                            torch_ext.safe_filesystem_op(os.makedirs, os.path.join(self.experiment_dir, 'last'), exist_ok=True)
-                            if os.path.exists(os.path.join(self.experiment_dir, 'last', 'model.pth')):
-                                os.system(f"cp {os.path.join(self.experiment_dir, 'last', 'model.pth')} {os.path.join(self.experiment_dir, 'last', 'model.pth.old')}")
-                            self.save(os.path.join(self.experiment_dir, 'last', 'model'), all_state_dict)
-
                     if mean_rewards[0] > self.last_mean_rewards and epoch_num >= 10:
                         print('saving next best rewards: ', mean_rewards)
                         self.last_mean_rewards = mean_rewards[0]
@@ -1686,6 +1695,16 @@ class ContinuousA2CBase(A2CBase):
                     print('MAX FRAMES NUM!')
                     should_exit = True
 
+                archive_due = self.save_freq > 0 and epoch_num % self.save_freq == 0
+                if archive_due and interval is None:
+                    # Older tasks use a sparse schedule at 1, 4, 9, ... intervals.
+                    multiple = epoch_num // self.save_freq
+                    archive_due = math.isqrt(multiple) ** 2 == multiple
+                if archive_due and not should_exit:
+                    reward = self.mean_rewards if self.game_rewards.current_size > 0 else "none"
+                    archive = f"last_{self.config['name']}_ep_{epoch_num}_rew_{reward}"
+                    self.save(os.path.join(self.nn_dir, archive), all_state_dict)
+
                 update_time = 0
             else:
                 if self.multi_gpu:
@@ -1693,14 +1712,23 @@ class ContinuousA2CBase(A2CBase):
                     dist.gather_object(state)
 
             if self.multi_gpu:
-                should_exit_t = torch.tensor(should_exit, device=self.device).float()
-                dist.broadcast(should_exit_t, 0)
-                should_exit = should_exit_t.float().item()
+                exit_flag = torch.tensor(int(should_exit or stop.requested), device="cpu" if dist.get_backend() == "gloo" else self.ppo_device)
+                dist.all_reduce(exit_flag, op=dist.ReduceOp.MAX)
+                should_exit = bool(exit_flag.item())
+            else:
+                should_exit = should_exit or stop.requested
+
+            if self.global_rank == 0:
+                if interval is None:
+                    due = self.save_freq > 0 and epoch_num % 200 == 0
+                else:
+                    due = interval > 0 and (epoch_num == 1 or time.monotonic() - last_save >= interval)
+                if due or (should_exit and interval is not None):
+                    folder = os.path.join(self.experiment_dir, "last")
+                    os.makedirs(folder, exist_ok=True)
+                    self.save(os.path.join(folder, "model"), all_state_dict)
+                    last_save = time.monotonic()
+                if should_exit:
+                    self.writer.flush()
             if should_exit:
                 return self.last_mean_rewards, epoch_num
-
-            if should_exit:
-                return self.last_mean_rewards, epoch_num
-
-            # print("Epoch done")
-            # time.sleep(3)

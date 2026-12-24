@@ -53,8 +53,9 @@ def main() -> None:
         "--checkpoint_load_mode",
         choices=("resume", "weights"),
         default="resume",
-        help="resume restores optimizer/rollout/env state; weights starts fresh from model weights.",
+        help="resume restores optimizer and curriculum with fresh episodes; weights loads model weights only.",
     )
+    parser.add_argument("--sapg-block", "--sapg_block", type=int, help="Zero-based SAPG group for --test")
     parser.add_argument("--rl_device", default="cuda:0")
     parser.add_argument("--sim_device", default="cuda:0")
     # --- Video ---
@@ -127,7 +128,11 @@ def train(args_cli: argparse.Namespace) -> None:
     @hydra_task_config_with_yaml(args_cli.task, args_cli.agent)
     def run(env_cfg, agent_cfg: dict) -> None:
         hydra_run_dir = HydraConfig.get().runtime.output_dir
-
+        config = agent_cfg["params"]["config"]
+        if args_cli.sapg_block is not None:
+            if not args_cli.test:
+                raise ValueError("--sapg-block selects a policy for --test only")
+            config.setdefault("player", {})["sapg_block"] = args_cli.sapg_block
         # sim_device CLI flag still wins — it's a launcher-level concern, not
         # something we expect in the task YAML.
         env_cfg.sim.device = args_cli.sim_device

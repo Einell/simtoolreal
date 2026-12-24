@@ -43,6 +43,22 @@ class SimToolRealEnv(DirectRLEnv):
         apply_physx_material_properties(self)
         allocate_state_buffers(self)
 
+    def get_curriculum_state(self):
+        return {
+            "success_tolerance": self._current_success_tolerance,
+            "frame_counter": self._frame_counter,
+            "last_update": self._last_curriculum_update,
+            "prev_successes": self._prev_episode_successes.clone(),
+        }
+
+    def set_curriculum_state(self, state):
+        self._current_success_tolerance = float(state["success_tolerance"])
+        self._frame_counter = int(state["frame_counter"])
+        self._last_curriculum_update = int(state["last_update"])
+        previous = state["prev_successes"]
+        if previous.shape == self._prev_episode_successes.shape:
+            self._prev_episode_successes.copy_(previous)
+
     def _setup_scene(self) -> None:
         setup_scene(self)
 

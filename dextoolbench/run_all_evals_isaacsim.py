@@ -47,6 +47,7 @@ object_category_to_task_names = {
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--policy-dir", type=Path, default=Path("outputs/tianji_policy"),
                     help="Directory containing Tianji config.yaml and model.pth")
+parser.add_argument("--sapg-block", "--sapg_block", type=int, help="Zero-based SAPG group (default: last)")
 args = parser.parse_args()
 POLICY_NAME_TO_PATH = {args.policy_dir.name: args.policy_dir}
 DOWNSAMPLE_FACTOR = 1
@@ -87,6 +88,8 @@ for i, (object_category, object_name, task_name, policy_name) in tqdm(
     output_dir = Path(
         f"evals_isaacsim/{DATE_STR}/{object_category}/{object_name}/{task_name}/{policy_name}"
     )
+    if args.sapg_block is not None:
+        output_dir = output_dir / f"block_{args.sapg_block}"
     policy_path = POLICY_NAME_TO_PATH[policy_name]
     checkpoint_path = policy_path / "model.pth"
     config_path = policy_path / "config.yaml"
@@ -104,6 +107,8 @@ for i, (object_category, object_name, task_name, policy_name) in tqdm(
         "--num_episodes", str(NUM_EPISODES),
         "--downsample_factor", str(DOWNSAMPLE_FACTOR),
     ]
+    if args.sapg_block is not None:
+        cmd.extend(["--sapg-block", str(args.sapg_block)])
     log_info(f"Running command: {cmd}")
     subprocess.run(cmd, check=True)
     log_info(f"{i}/{total} Done")

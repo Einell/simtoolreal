@@ -70,6 +70,19 @@ scripts/lab3.sh python isaacsimenvs/train.py \
 `num_envs × horizon_length`，默认 horizon 为 16。每次运行都会重新转换 URDF，
 启动时间随资产数量增加。
 
+### 保存和续训
+
+PPO 和 SAPG 在第 1 轮完成后、之后每隔约 15 分钟以及正常结束时更新运行目录下的
+`<实验名>/last/model.pth`。写完临时文件后再原子替换，上一份保留为 `model.pth.old`。
+`agent.params.config.save_interval_seconds=900` 控制定时保存间隔。
+`save_frequency` 控制 `nn/` 的归档间隔，默认 3000 轮。
+训练循环收到 SIGINT、SIGTERM 或 SIGHUP 后会在当前轮完成时保存退出。强制终止无法触发保存。
+
+在原训练命令中加上 `--checkpoint "$CHECKPOINT" --checkpoint_load_mode resume`。
+保留原来的算法、分组和训练设置。新运行恢复模型、优化器、学习率、轮数、步数和成功容差课程，
+并从新仿真回合开始。旧检查点中缺失的状态沿用初始化值。
+只想加载网络权重时使用 `--checkpoint_load_mode weights`。
+
 ## 4. Tianji 策略与 DexToolBench
 
 原版 pretrained_policy 适配 29 轴 KUKA / SHARPA，不能直接加载到 28 轴 Tianji。
@@ -84,6 +97,10 @@ scripts/lab3.sh python dextoolbench/eval_isaacsim.py \
   --output_dir evals_isaacsim/hammer_tianji
 cat evals_isaacsim/hammer_tianji/eval.json
 ```
+
+单项和批量评测都支持 `--sapg-block`，编号从 0 开始。六组 SAPG 默认使用第 5 组，
+对应训练日志的最后一组，传 `--sapg-block 0` 可复现旧评测的分组选择。
+单项结果的 `sapg_block` 记录实际分组。PPO 不传该选项，直接输入 137 维策略观测。
 
 仓库含 24 条轨迹和对应工具模型，仿真评测无需另行下载 RGB-D 原始数据。
 批量评测使用 --policy-dir 指定

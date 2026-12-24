@@ -1,4 +1,5 @@
 import os
+import tempfile
 import numpy as np
 import torch
 import torch.nn as nn
@@ -63,7 +64,7 @@ def safe_filesystem_op(func, *args, **kwargs):
         try:
             return func(*args, **kwargs)
         except Exception as exc:
-            print(f'Exception {exc} when trying to execute {func} with args:{args} and kwargs:{kwargs}...')
+            print(f"Exception {exc} when trying to execute {func}")
             wait_sec = 2 ** attempt
             print(f'Waiting {wait_sec} before trying again...')
             time.sleep(wait_sec)
@@ -71,14 +72,34 @@ def safe_filesystem_op(func, *args, **kwargs):
     raise RuntimeError(f'Could not execute {func}, give up after {num_attempts} attempts...')
 
 def safe_symlink(src, dst):
-    try:
-        safe_filesystem_op(os.remove, dst)
-    except (FileExistsError, RuntimeError):
-        pass
-    safe_filesystem_op(os.symlink, src, dst)
+    # The first best checkpoint has no existing link to remove.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(dst) or ".") as tmp:
+        link = os.path.join(tmp, "model")
+        os.symlink(src, link)
+        os.replace(link, dst)
+
+
+def _atomic_save(state, filename):
+    filename = os.fspath(filename)
+    folder = os.path.dirname(filename) or "."
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".checkpoint-") as tmp:
+        path = os.path.join(tmp, "state")
+        with open(path, "wb") as stream:
+            torch.save(state, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.path.basename(filename) == "model.pth" and os.path.basename(folder) == "last":
+            # Keep the previous complete file for load_checkpoint's .old fallback.
+            if os.path.isfile(filename):
+                previous = os.path.join(tmp, "previous")
+                os.link(filename, previous)
+                os.replace(previous, filename + ".old")
+        os.replace(path, filename)
+
 
 def safe_save(state, filename):
-    return safe_filesystem_op(torch.save, state, filename)
+    return safe_filesystem_op(_atomic_save, state, filename)
+
 
 def safe_load(filename):
     return safe_filesystem_op(torch.load, filename, weights_only=False, map_location='cpu')

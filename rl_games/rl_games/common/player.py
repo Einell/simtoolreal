@@ -88,17 +88,27 @@ class BasePlayer(object):
 
         self.expl_type = config.get('expl_type', 'none')
 
-        if self.expl_type != 'none':
-            if self.expl_type.startswith('mixed_expl'):
-                embedding_genvec = torch.linspace(50.0, 0.0, self.env.num_envs).to(self.device_name)
-                if 'disjoint' in self.expl_type or 'learn_param' in self.expl_type:
-                    self.intr_reward_coef_embd = embedding_genvec.reshape(-1,1)
-                else:
-                    self.intr_reward_coef_embd = create_sinusoidal_encoding(embedding_genvec, config.get('expl_reward_coef_embd_size', 32), n=100).to(self.device_name)
-            elif self.expl_type.startswith('simple'):
-                self.intr_reward_coef_embd = None
-        else:
-            self.intr_reward_coef_embd = None
+        self.sapg_block = self.player_config.get("sapg_block")
+        self.intr_reward_coef_embd = None
+        if self.expl_type.startswith("mixed_expl"):
+            actors, size = config["num_actors"], config["expl_coef_block_size"]
+            if size <= 0 or actors <= 0 or actors % size:
+                raise ValueError("Invalid training num_actors / expl_coef_block_size")
+            blocks = actors // size
+            if self.sapg_block is None:
+                self.sapg_block = blocks - 1
+            if not isinstance(self.sapg_block, int) or not 0 <= self.sapg_block < blocks:
+                raise ValueError(f"sapg_block must be in [0, {blocks - 1}]")
+            # Reproduce training identifiers exactly, independent of evaluation batch size.
+            grid = torch.linspace(50.0, 0.0, blocks).to(self.device_name)
+            if "disjoint" in self.expl_type or "learn_param" in self.expl_type:
+                codes = grid[:, None]
+            else:
+                codes = create_sinusoidal_encoding(grid, config.get("expl_reward_coef_embd_size", 32), n=100)
+            self.coef_ids = codes[:, 0]
+            self.intr_reward_coef_embd = codes[self.sapg_block].expand(self.env.num_envs, -1)
+        elif self.sapg_block is not None:
+            raise ValueError("sapg_block is only valid for SAPG policies")
 
         if self.evaluation and self.dir_to_monitor is not None:
             self.checkpoint_mutex = threading.Lock()

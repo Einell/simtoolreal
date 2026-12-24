@@ -62,6 +62,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force_table_urdf", action=argparse.BooleanOptionalAction,
                         default=True,
                         help="Always use the default table URDF regardless of category.")
+    parser.add_argument("--sapg-block", "--sapg_block", type=int, help="Zero-based SAPG group (default: last)")
     parser.add_argument("--rl_device", default="cuda")
     return parser
 
@@ -167,6 +168,7 @@ def evaluate(args: argparse.Namespace) -> None:
         config_path=args.config_path,
         checkpoint_path=args.checkpoint_path,
         device=args.rl_device,
+        sapg_block=args.sapg_block,
         num_envs=1,
     )
 
@@ -216,6 +218,7 @@ def evaluate(args: argparse.Namespace) -> None:
         with open(output_dir / "eval.json", "w") as f:
             json.dump(
                 {
+                    "sapg_block": player.player.sapg_block,
                     "avg_goal_pct": avg_goal_pct,
                     "avg_time_sec": avg_time_sec,
                     "episode_goal_pcts": episode_goal_pcts,

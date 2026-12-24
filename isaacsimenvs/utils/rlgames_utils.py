@@ -293,10 +293,28 @@ def register_rlgames_env(
                 return gym.spaces.Box(-self._clip_obs, self._clip_obs, spec.shape, dtype=spec.dtype)
         wrapper_cls = _DAggerRlGamesVecEnvWrapper
 
+    class CurriculumGpuEnv(RlGamesGpuEnv):
+        # Apply completed-episode statistics after the first fresh PhysX reset.
+        pending = None
+
+        def get_env_state(self):
+            return {"curriculum": self.env.unwrapped.get_curriculum_state()}
+
+        def set_env_state(self, state):
+            self.pending = (state or {}).get("curriculum")
+
+        def reset(self):
+            obs = super().reset()
+            if self.pending is not None:
+                self.env.unwrapped.set_curriculum_state(self.pending)
+                self.pending = None
+            return obs
+
+    gpu_env = CurriculumGpuEnv if hasattr(env.unwrapped, "get_curriculum_state") else RlGamesGpuEnv
     wrapped = wrapper_cls(env, rl_device, clip_obs, clip_actions)
     vecenv.register(
         "IsaacRlgWrapper",
-        lambda config_name, num_actors, **kw: RlGamesGpuEnv(config_name, num_actors, **kw),
+        lambda config_name, num_actors, **kw: gpu_env(config_name, num_actors, **kw),
     )
     env_configurations.register(
         name,

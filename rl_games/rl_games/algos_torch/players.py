@@ -1,4 +1,3 @@
-from rl_games.common.custom_utils import create_sinusoidal_encoding
 from rl_games.common.player import BasePlayer
 from rl_games.algos_torch import torch_ext
 from rl_games.algos_torch.running_mean_std import RunningMeanStd
@@ -46,12 +45,7 @@ class PpoPlayerContinuous(BasePlayer):
         } 
         
         if self.expl_type.startswith('mixed_expl'):
-            # TODO: remove the hardcoded value 6. Change it manually to number of blocks tilll then.
-            if 'disjoint' in self.expl_type or 'learn_param' in self.expl_type:
-                ids = torch.linspace(50.0, 0.0, 6).to(self.device_name).reshape(-1,1)
-            else:
-                ids = create_sinusoidal_encoding(torch.linspace(50.0, 0.0, 6), self.config.get('expl_reward_coef_embd_size', 32), n=100).to(self.device_name)
-            config['coef_ids'] = ids[::self.num_agents,0]
+            config['coef_ids'] = self.coef_ids
             config['coef_id_idx'] = self.obs_shape[0]
                     
         self.model = self.network.build(config)
@@ -103,8 +97,10 @@ class PpoPlayerContinuous(BasePlayer):
                 self.model.running_mean_std.load_state_dict(checkpoint['running_mean_std'])
 
             env_state = checkpoint.get('env_state', None)
-            if self.env is not None and env_state is not None:
-                self.env.set_env_state(env_state)
+            # Evaluation uses its own task settings, never the training curriculum.
+            if env_state is not None and not self.config.get("fresh_episodes_on_resume", False):
+                if hasattr(self.env, "set_env_state"):
+                    self.env.set_env_state(env_state)
 
         self.loaded_checkpoint = fn
         

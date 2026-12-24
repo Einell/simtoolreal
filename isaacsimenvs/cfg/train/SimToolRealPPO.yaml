@@ -84,6 +84,8 @@ params:
     score_to_win: 1000000
     max_epochs: 1000000
     save_best_after: 100
+    fresh_episodes_on_resume: true
+    save_interval_seconds: 900  # rolling last/model.pth after a complete update
     save_frequency: 3000
     print_stats: True
     grad_norm: 1.0

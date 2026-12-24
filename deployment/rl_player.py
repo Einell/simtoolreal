@@ -24,6 +24,7 @@ class RlPlayer:
         checkpoint_path: Optional[str],
         device: str,
         num_envs: int = 1,
+        sapg_block: Optional[int] = None,
     ) -> None:
         self.num_observations = num_observations
         self.num_actions = num_actions
@@ -40,7 +41,10 @@ class RlPlayer:
         self.set_env_state = lambda *args, **kwargs: None
 
         self.cfg = read_cfg(config_path=config_path, device=self.device)
-        # self._run_sanity_checks()
+        if sapg_block is not None:
+            self.cfg["train"]["params"]["config"].setdefault("player", {})["sapg_block"] = sapg_block
+        if checkpoint_path is not None and not os.path.isfile(checkpoint_path):
+            raise FileNotFoundError(checkpoint_path)
         self.player = self.create_rl_player(checkpoint_path=checkpoint_path)
 
     def create_rl_player(
@@ -67,7 +71,6 @@ class RlPlayer:
         runner = Runner()
         runner.load(config)
 
-        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
         player = runner.create_player()
         player.init_rnn()
         player.has_batch_dimension = True
@@ -94,10 +97,9 @@ class RlPlayer:
         batch_size = obs.shape[0]
         assert_equals(obs.shape, (batch_size, self.num_observations))
 
-        # SAPG HACK: Need to idx to end of observation
-        obs = torch.cat(
-            [obs, 50.0 + torch.zeros((batch_size, 1), device=self.device)], dim=1
-        )
+        code = self.player.intr_reward_coef_embd
+        if code is not None:
+            obs = torch.cat((obs, code[:1].expand(batch_size, -1).to(obs)), dim=1)
 
         normalized_action = self.player.get_action(
             obs=obs, is_deterministic=deterministic_actions
