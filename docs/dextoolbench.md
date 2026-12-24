@@ -182,11 +182,11 @@ split the mesh into convex parts.
 The generator writes a separate `<object_name>_decomposed.urdf` next to the
 original (the original is never modified): visual stays the original mesh,
 collision becomes the N convex parts, and the inertial is made explicit (see the
-note below). **Run it in the Python 3.11 `.venv_isaacsim`** (it needs
+note below). **Run it in the Isaac Lab 3 container** (it needs
 `xml.etree.ElementTree.indent`, Python 3.9+):
 
 ```bash
-.venv_isaacsim/bin/python dextoolbench/generate_collision_meshes.py \
+scripts/lab3.sh python dextoolbench/generate_collision_meshes.py \
   --object_name <object_name>          # omit --object_name to (re)do all tools
 ```
 

@@ -4,9 +4,10 @@ Clone of ``run_all_evals_isaacgym.py`` driving ``eval_isaacsim.py``. Each combin
 runs in a fresh subprocess (Kit cannot cleanly tear down within a process,
 same constraint as Isaac Gym). Run from the repo root:
 
-    OMNI_KIT_ACCEPT_EULA=YES .venv_isaacsim/bin/python dextoolbench/run_all_evals_isaacsim.py
+    scripts/lab3.sh python dextoolbench/run_all_evals_isaacsim.py
 """
 
+import argparse
 import subprocess
 import sys
 import time
@@ -43,9 +44,11 @@ object_category_to_task_names = {
     "brush": ["sweep_forward", "sweep_right"],
 }
 
-POLICY_NAME_TO_PATH = {
-    "pretrained_policy": Path("pretrained_policy"),
-}
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--policy-dir", type=Path, default=Path("outputs/tianji_policy"),
+                    help="Directory containing Tianji config.yaml and model.pth")
+args = parser.parse_args()
+POLICY_NAME_TO_PATH = {args.policy_dir.name: args.policy_dir}
 DOWNSAMPLE_FACTOR = 1
 NUM_EPISODES = 10
 
@@ -90,18 +93,18 @@ for i, (object_category, object_name, task_name, policy_name) in tqdm(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     # Fresh subprocess per combination: Kit does not tear down cleanly in-process.
-    cmd = (
-        f"{sys.executable} {script_path} "
-        f"--object_category {object_category} "
-        f"--object_name {object_name} "
-        f"--task_name {task_name} "
-        f"--checkpoint_path {checkpoint_path} "
-        f"--config_path {config_path} "
-        f"--output_dir {output_dir} "
-        f"--num_episodes {NUM_EPISODES} "
-        f"--downsample_factor {DOWNSAMPLE_FACTOR}"
-    )
+    cmd = [
+        sys.executable, str(script_path),
+        "--object_category", object_category,
+        "--object_name", object_name,
+        "--task_name", task_name,
+        "--checkpoint_path", str(checkpoint_path),
+        "--config_path", str(config_path),
+        "--output_dir", str(output_dir),
+        "--num_episodes", str(NUM_EPISODES),
+        "--downsample_factor", str(DOWNSAMPLE_FACTOR),
+    ]
     log_info(f"Running command: {cmd}")
-    subprocess.run(cmd, shell=True, check=True)
+    subprocess.run(cmd, check=True)
     log_info(f"{i}/{total} Done")
     log_info(f"Time taken for evaluation: {time.time() - start_time:.2f} seconds")

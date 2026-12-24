@@ -12,123 +12,26 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+import warp as wp
 
 import isaaclab.sim as sim_utils
 from isaaclab.utils.math import quat_from_angle_axis, quat_mul
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.assets import Articulation, ArticulationCfg, RigidObject, RigidObjectCfg
 from isaaclab.sim.converters import UrdfConverter, UrdfConverterCfg
-from isaaclab.sim.spawners.from_files import GroundPlaneCfg, UsdFileCfg, spawn_ground_plane
-from isaaclab.sim.spawners.wrappers import MultiUsdFileCfg
+from isaaclab.sim.spawners.from_files import UsdFileCfg
+from isaaclab.sim.spawners.wrappers import MultiAssetSpawnerCfg
 from isaaclab.sim.utils import find_matching_prim_paths, get_current_stage
 
+from simtoolreal_shared.tianji import (
+    ARM_DEFAULT, ARM_HIGH, ARM_NAMES, FINGERTIP_LINK_NAMES, JOINT_NAMES_CANONICAL, ROBOT_POS, ROBOT_QUAT_XYZW,
+)
 from .generate_objects import generate_handle_head_urdfs
 
 
-# ----------------------------------------------------------------------------
-# Joint names / regexes / body names
-# ----------------------------------------------------------------------------
-
-ARM_JOINT_REGEX = "iiwa14_joint_.*"
-HAND_JOINT_REGEX = "left_.*"
-
-# Legacy policy order; Isaac Lab tensors are permuted at action/obs boundaries.
-JOINT_NAMES_CANONICAL: tuple[str, ...] = (
-    "iiwa14_joint_1", "iiwa14_joint_2", "iiwa14_joint_3", "iiwa14_joint_4",
-    "iiwa14_joint_5", "iiwa14_joint_6", "iiwa14_joint_7",
-    "left_1_thumb_CMC_FE", "left_thumb_CMC_AA", "left_thumb_MCP_FE",
-    "left_thumb_MCP_AA", "left_thumb_IP",
-    "left_2_index_MCP_FE", "left_index_MCP_AA", "left_index_PIP", "left_index_DIP",
-    "left_3_middle_MCP_FE", "left_middle_MCP_AA", "left_middle_PIP", "left_middle_DIP",
-    "left_4_ring_MCP_FE", "left_ring_MCP_AA", "left_ring_PIP", "left_ring_DIP",
-    "left_5_pinky_CMC", "left_pinky_MCP_FE", "left_pinky_MCP_AA",
-    "left_pinky_PIP", "left_pinky_DIP",
-)
-assert len(JOINT_NAMES_CANONICAL) == 29
-
-PALM_BODY_NAME = "iiwa14_link_7"
-# Merged fingertip bodies land on the DP links in both sims.
-FINGERTIP_BODY_REGEX = "left_(index|middle|ring|thumb|pinky)_DP"
-FINGERTIP_LINK_NAMES: tuple[str, ...] = (
-    "left_index_DP", "left_middle_DP", "left_ring_DP",
-    "left_thumb_DP", "left_pinky_DP",
-)
-
-
-# Per-joint PD gains and dynamics (verified with pretrained checkpoint).
-ARM_JOINT_STIFFNESS: dict[str, float] = {
-    "iiwa14_joint_1": 600.0, "iiwa14_joint_2": 600.0, "iiwa14_joint_3": 500.0,
-    "iiwa14_joint_4": 400.0, "iiwa14_joint_5": 200.0, "iiwa14_joint_6": 200.0,
-    "iiwa14_joint_7": 200.0,
-}
-ARM_JOINT_DAMPING: dict[str, float] = {
-    "iiwa14_joint_1": 27.027026473513512, "iiwa14_joint_2": 27.027026473513512,
-    "iiwa14_joint_3": 24.672186769721083, "iiwa14_joint_4": 22.067474708266914,
-    "iiwa14_joint_5": 9.752538131173853, "iiwa14_joint_6": 9.147747263670984,
-    "iiwa14_joint_7": 9.147747263670984,
-}
-
-HAND_JOINT_STIFFNESS: dict[str, float] = {
-    "left_1_thumb_CMC_FE": 6.95, "left_thumb_CMC_AA": 13.2, "left_thumb_MCP_FE": 4.76,
-    "left_thumb_MCP_AA": 6.62, "left_thumb_IP": 0.9,
-    "left_2_index_MCP_FE": 4.76, "left_index_MCP_AA": 6.62,
-    "left_index_PIP": 0.9, "left_index_DIP": 0.9,
-    "left_3_middle_MCP_FE": 4.76, "left_middle_MCP_AA": 6.62,
-    "left_middle_PIP": 0.9, "left_middle_DIP": 0.9,
-    "left_4_ring_MCP_FE": 4.76, "left_ring_MCP_AA": 6.62,
-    "left_ring_PIP": 0.9, "left_ring_DIP": 0.9,
-    "left_5_pinky_CMC": 1.38, "left_pinky_MCP_FE": 4.76, "left_pinky_MCP_AA": 6.62,
-    "left_pinky_PIP": 0.9, "left_pinky_DIP": 0.9,
-}
-HAND_JOINT_DAMPING: dict[str, float] = {
-    "left_1_thumb_CMC_FE": 0.28676845, "left_thumb_CMC_AA": 0.40845109,
-    "left_thumb_MCP_FE": 0.20394083, "left_thumb_MCP_AA": 0.24044435,
-    "left_thumb_IP": 0.04190723,
-    "left_2_index_MCP_FE": 0.20859232, "left_index_MCP_AA": 0.24595532,
-    "left_index_PIP": 0.04243185, "left_index_DIP": 0.03504461,
-    "left_3_middle_MCP_FE": 0.2085923, "left_middle_MCP_AA": 0.24595532,
-    "left_middle_PIP": 0.04243185, "left_middle_DIP": 0.03504461,
-    "left_4_ring_MCP_FE": 0.20859226, "left_ring_MCP_AA": 0.24595528,
-    "left_ring_PIP": 0.04243183, "left_ring_DIP": 0.0350446,
-    "left_5_pinky_CMC": 0.02782345, "left_pinky_MCP_FE": 0.20859229,
-    "left_pinky_MCP_AA": 0.24595528, "left_pinky_PIP": 0.04243183,
-    "left_pinky_DIP": 0.0350446,
-}
-HAND_JOINT_ARMATURE: dict[str, float] = {
-    "left_1_thumb_CMC_FE": 0.0032, "left_thumb_CMC_AA": 0.0032,
-    "left_thumb_MCP_FE": 0.00265, "left_thumb_MCP_AA": 0.00265, "left_thumb_IP": 0.0006,
-    "left_2_index_MCP_FE": 0.00265, "left_index_MCP_AA": 0.00265,
-    "left_index_PIP": 0.0006, "left_index_DIP": 0.00042,
-    "left_3_middle_MCP_FE": 0.00265, "left_middle_MCP_AA": 0.00265,
-    "left_middle_PIP": 0.0006, "left_middle_DIP": 0.00042,
-    "left_4_ring_MCP_FE": 0.00265, "left_ring_MCP_AA": 0.00265,
-    "left_ring_PIP": 0.0006, "left_ring_DIP": 0.00042,
-    "left_5_pinky_CMC": 0.00012, "left_pinky_MCP_FE": 0.00265,
-    "left_pinky_MCP_AA": 0.00265, "left_pinky_PIP": 0.0006, "left_pinky_DIP": 0.00042,
-}
-HAND_JOINT_FRICTION: dict[str, float] = {
-    "left_1_thumb_CMC_FE": 0.132, "left_thumb_CMC_AA": 0.132,
-    "left_thumb_MCP_FE": 0.07456, "left_thumb_MCP_AA": 0.07456, "left_thumb_IP": 0.01276,
-    "left_2_index_MCP_FE": 0.07456, "left_index_MCP_AA": 0.07456,
-    "left_index_PIP": 0.01276, "left_index_DIP": 0.00378738,
-    "left_3_middle_MCP_FE": 0.07456, "left_middle_MCP_AA": 0.07456,
-    "left_middle_PIP": 0.01276, "left_middle_DIP": 0.00378738,
-    "left_4_ring_MCP_FE": 0.07456, "left_ring_MCP_AA": 0.07456,
-    "left_ring_PIP": 0.01276, "left_ring_DIP": 0.00378738,
-    "left_5_pinky_CMC": 0.012, "left_pinky_MCP_FE": 0.07456,
-    "left_pinky_MCP_AA": 0.07456, "left_pinky_PIP": 0.01276, "left_pinky_DIP": 0.00378738,
-}
-
-assert len(ARM_JOINT_STIFFNESS) == 7 and len(ARM_JOINT_DAMPING) == 7
-assert len(HAND_JOINT_STIFFNESS) == 22 and len(HAND_JOINT_DAMPING) == 22
-assert len(HAND_JOINT_ARMATURE) == 22 and len(HAND_JOINT_FRICTION) == 22
-
-# Proven-working default arm pose (isaacsim_conversion/isaacsim_env.py:101-109).
-ARM_DEFAULT_JOINT_POS: dict[str, float] = {
-    "iiwa14_joint_1": -1.571, "iiwa14_joint_2": 1.571, "iiwa14_joint_3": 0.0,
-    "iiwa14_joint_4": 1.376, "iiwa14_joint_5": 0.0, "iiwa14_joint_6": 1.485,
-    "iiwa14_joint_7": 1.308,
-}
+ARM_JOINT_REGEX = "Joint[1-7]_R"
+HAND_JOINT_REGEX = "right_.*_joint"
+PALM_BODY_NAME = "right_hand_base_link"
 
 _CONTACT_OFFSET = 0.002
 _REST_OFFSET = 0.0
@@ -149,46 +52,38 @@ _PHYSICS_SPECS: dict[str, tuple[str, str, str]] = {
 
 
 def build_robot_articulation_usd_cfg(
-    usd_path: str, *, start_arm_higher: bool = False
+    usd_path: str, *, start_arm_higher: bool = False, contact_reports: bool = False
 ) -> ArticulationCfg:
-    arm_default = dict(ARM_DEFAULT_JOINT_POS)
-    if start_arm_higher:
-        # Matches the gym env's startArmHigher eval pose.
-        arm_default["iiwa14_joint_2"] -= math.radians(10.0)
-        arm_default["iiwa14_joint_4"] += math.radians(10.0)
+    # Inherit the per-joint drives, effort and velocity limits from the optimized USD.
     return ArticulationCfg(
         prim_path="/World/envs/env_.*/Robot",
-        spawn=UsdFileCfg(usd_path=usd_path),
+        spawn=UsdFileCfg(usd_path=usd_path, activate_contact_sensors=contact_reports),
         init_state=ArticulationCfg.InitialStateCfg(
-            pos=(0.0, 0.8, 0.0),
-            rot=(1.0, 0.0, 0.0, 0.0),
+            pos=ROBOT_POS,
+            rot=ROBOT_QUAT_XYZW,
             joint_pos={
-                **arm_default,
-                **{name: 0.0 for name in HAND_JOINT_STIFFNESS},
+                **dict(zip(ARM_NAMES, ARM_HIGH if start_arm_higher else ARM_DEFAULT)),
+                HAND_JOINT_REGEX: 0.0,
             },
             joint_vel={".*": 0.0},
         ),
         actuators={
-            "arm": ImplicitActuatorCfg(
-                joint_names_expr=[ARM_JOINT_REGEX],
-                stiffness=ARM_JOINT_STIFFNESS,
-                damping=ARM_JOINT_DAMPING,
-            ),
-            "hand": ImplicitActuatorCfg(
-                joint_names_expr=[HAND_JOINT_REGEX],
-                stiffness=HAND_JOINT_STIFFNESS,
-                damping=HAND_JOINT_DAMPING,
-                armature=HAND_JOINT_ARMATURE,
-            ),
+            "arm": ImplicitActuatorCfg(joint_names_expr=[ARM_JOINT_REGEX], stiffness=None, damping=None),
+            "hand": ImplicitActuatorCfg(joint_names_expr=[HAND_JOINT_REGEX], stiffness=None, damping=None),
         },
     )
 
 
-def build_rigid_object_cfg(prim_path: str, usd_paths: list[str]) -> RigidObjectCfg:
+def build_rigid_object_cfg(name: str, usd_paths: list[str], env_paths: list[str]) -> RigidObjectCfg:
     """Spawn a RigidObject from one or more pre-baked USDs (round-robin)."""
+    variants = [UsdFileCfg(usd_path=path) for path in usd_paths]
     return RigidObjectCfg(
-        prim_path=prim_path,
-        spawn=MultiUsdFileCfg(usd_path=list(usd_paths), random_choice=False),
+        prim_path=f"/World/envs/env_.*/{name}",
+        spawn=MultiAssetSpawnerCfg(
+            assets_cfg=[variants[i % len(variants)] for i in range(len(env_paths))],
+            spawn_paths=[f"{path}/{name}" for path in env_paths],
+            random_choice=False,
+        ),
     )
 
 
@@ -431,7 +326,7 @@ def setup_student_camera(env) -> None:
             ),
             offset=camera_cfg_cls.OffsetCfg(
                 pos=tuple(float(x) for x in cfg.camera_pos),
-                rot=tuple(float(x) for x in cfg.camera_quat_wxyz),
+                rot=(*cfg.camera_quat_wxyz[1:], cfg.camera_quat_wxyz[0]),
                 convention=str(cfg.camera_convention),
             ),
         )
@@ -513,7 +408,7 @@ def setup_student_camera(env) -> None:
             update_period=float(getattr(cfg, "camera_update_period_s", 0.0)),
             offset=MultiMeshRayCasterCameraCfg.OffsetCfg(
                 pos=tuple(float(x) for x in cfg.camera_pos),
-                rot=tuple(float(x) for x in cfg.camera_quat_wxyz),
+                rot=(*cfg.camera_quat_wxyz[1:], cfg.camera_quat_wxyz[0]),
                 convention=str(cfg.camera_convention),
             ),
             mesh_prim_paths=raycast_targets,
@@ -575,7 +470,7 @@ def setup_student_camera(env) -> None:
                     clipping_range=tuple(float(x) for x in cfg.clipping_range),
                 ),
                 offset=TiledCameraCfg.OffsetCfg(
-                    pos=pos, rot=quat, convention=str(cfg.camera_convention),
+                    pos=pos, rot=(*quat[1:], quat[0]), convention=str(cfg.camera_convention),
                 ),
             )
 
@@ -788,12 +683,12 @@ def _apply_camera_pose_rand_at_reset(env, env_ids: torch.Tensor) -> None:
     pos_range = torch.as_tensor(cfg.camera_pos_noise_m, device=device, dtype=torch.float32)
     rot_range_deg = torch.as_tensor(cfg.camera_rot_noise_deg, device=device, dtype=torch.float32)
     base_pos = torch.as_tensor(cfg.camera_pos, device=device, dtype=torch.float32)
-    base_quat = torch.as_tensor(cfg.camera_quat_wxyz, device=device, dtype=torch.float32)
+    base_quat = torch.as_tensor(cfg.camera_quat_wxyz, device=device, dtype=torch.float32).roll(-1)
 
     pos_noise = (torch.rand(n, 3, device=device) * 2.0 - 1.0) * pos_range
     rot_noise_rad = (torch.rand(n, 3, device=device) * 2.0 - 1.0) * rot_range_deg * (torch.pi / 180.0)
 
-    # RPY → wxyz quat: q = q_yaw * q_pitch * q_roll
+    # RPY → xyzw quat: q = q_yaw * q_pitch * q_roll
     axes = torch.eye(3, device=device, dtype=torch.float32)
     q_roll = quat_from_angle_axis(rot_noise_rad[:, 0], axes[0].expand(n, -1))
     q_pitch = quat_from_angle_axis(rot_noise_rad[:, 1], axes[1].expand(n, -1))
@@ -915,8 +810,8 @@ def _run_foundation_stereo(env, cfg) -> torch.Tensor:
             "produced no RGB output."
         )
     # Replicator returns (B, H, W, 4) uint8 -> (B, 3, H, W) float in [0, 255].
-    left  = left_rgba[..., :3].permute(0, 3, 1, 2).float().contiguous()
-    right = right_rgba[..., :3].permute(0, 3, 1, 2).float().contiguous()
+    left = left_rgba.torch[..., :3].permute(0, 3, 1, 2).float().contiguous()
+    right = right_rgba.torch[..., :3].permute(0, 3, 1, 2).float().contiguous()
 
     # fx in pixels at the FS-render resolution.
     fx_px = float(cfg.fs_stereo_width) * float(cfg.focal_length) \
@@ -1017,7 +912,7 @@ def read_student_camera_image(env) -> torch.Tensor:
     camera.update(dt, force_recompute=False)
 
     outputs = camera.data.output
-    available = {key: value for key, value in outputs.items() if value is not None}
+    available = {key: value.torch for key, value in outputs.items() if value is not None}
     if not available:
         raise RuntimeError("Student camera produced no outputs.")
 
@@ -1108,7 +1003,8 @@ def _prepare_urdf_for_isaacsim(asset_path: str, usd_work_dir: Path) -> str:
     cannot start with a digit.  When needed, write a temporary URDF with safe
     mesh aliases while leaving the source asset untouched.
     """
-    urdf_path = Path(asset_path)
+    # Importer 3 silently drops meshes if the source URDF path is relative.
+    urdf_path = Path(asset_path).resolve()
     tree = ET.parse(urdf_path)
     root = tree.getroot()
 
@@ -1145,7 +1041,7 @@ def _prepare_urdf_for_isaacsim(asset_path: str, usd_work_dir: Path) -> str:
         mesh_tag.set("filename", str(alias))
 
     if not changed:
-        return asset_path
+        return str(urdf_path)
 
     # The copied URDF lives in the converter work dir, so make every remaining
     # mesh path absolute to preserve source-relative references.
@@ -1211,7 +1107,8 @@ def _apply_urdf_sdf_collision_markers(
 
     from pxr import Usd, UsdPhysics
 
-    from isaaclab.sim.schemas import SDFMeshPropertiesCfg, define_mesh_collision_properties
+    from isaaclab.sim.schemas import define_mesh_collision_properties
+    from isaaclab_physx.sim.schemas import PhysxSDFMeshPropertiesCfg
 
     raw_usd_path = Path(usd_path)
     physics_usd_path = raw_usd_path.parent / "configuration" / f"{raw_usd_path.stem}_physics.usd"
@@ -1243,7 +1140,7 @@ def _apply_urdf_sdf_collision_markers(
     for prim, marker in collider_matches or fallback_matches:
         define_mesh_collision_properties(
             str(prim.GetPath()),
-            SDFMeshPropertiesCfg(
+            PhysxSDFMeshPropertiesCfg(
                 sdf_margin=marker.margin,
                 sdf_narrow_band_thickness=marker.narrow_band_thickness,
                 sdf_resolution=marker.resolution,
@@ -1270,98 +1167,6 @@ def _apply_urdf_sdf_collision_markers(
             f"in {edit_usd_path.name} ({details})",
             flush=True,
         )
-
-
-def _load_adjacent_links_map() -> dict[str, list[str]]:
-    """Load the gym-side link adjacency map (the link pairs whose self-collision
-    must be filtered) and merge LEFT+RIGHT into one map.
-
-    We load adjacent_links.py by file path: importing it as
-    ``isaacgymenvs.tasks.simtoolreal.adjacent_links`` would trigger
-    ``isaacgymenvs.tasks.__init__`` -> ``from isaacgym import gymapi``, which is
-    absent in ``.venv_isaacsim``. The file itself is pure dict literals.
-    Merging both handednesses is safe: links absent from the imported robot
-    (e.g. the right-hand links for a left-hand URDF) simply find no prim and are
-    skipped.
-    """
-    import importlib.util
-
-    from isaacgymenvs.utils.utils import get_repo_root_dir
-
-    path = get_repo_root_dir() / "isaacgymenvs/tasks/simtoolreal/adjacent_links.py"
-    spec = importlib.util.spec_from_file_location("_simtoolreal_adjacent_links", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    merged: dict[str, list[str]] = {}
-    for src in (
-        mod.LEFT_SHARPA_KUKA_LINK_TO_ADJACENT_LINKS,
-        mod.RIGHT_SHARPA_KUKA_LINK_TO_ADJACENT_LINKS,
-    ):
-        for link, neighbors in src.items():
-            merged.setdefault(link, [])
-            for nb in neighbors:
-                if nb not in merged[link]:
-                    merged[link].append(nb)
-    return merged
-
-
-def _apply_self_collision_filters(usd_path: str) -> None:
-    """Author USD ``FilteredPairsAPI`` on the robot's articulation links so the
-    adjacent-link pairs in ``adjacent_links.py`` do NOT self-collide — mirroring
-    Isaac Gym, which enables all self-collisions then masks adjacent links.
-
-    Only effective when the articulation has self-collision enabled
-    (``enabled_self_collisions=True`` + URDF import ``self_collision=True``).
-    Links merged away by ``merge_fixed_joints`` have no rigid-body prim and are
-    skipped (a merged link shares its parent's body and cannot self-collide
-    anyway).
-    """
-    from pxr import Usd, UsdPhysics
-
-    adjacency = _load_adjacent_links_map()
-
-    raw_usd_path = Path(usd_path)
-    physics_usd_path = raw_usd_path.parent / "configuration" / f"{raw_usd_path.stem}_physics.usd"
-    edit_usd_path = physics_usd_path if physics_usd_path.exists() else raw_usd_path
-
-    stage = Usd.Stage.Open(str(edit_usd_path), Usd.Stage.LoadAll)
-    if stage is None:
-        raise RuntimeError(f"Failed to open USD while applying self-collision filters: {edit_usd_path}")
-    stage.Load()
-
-    body_by_name: dict[str, Usd.Prim] = {}
-    for prim in Usd.PrimRange(stage.GetPseudoRoot(), Usd.TraverseInstanceProxies()):
-        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            body_by_name[prim.GetName()] = prim
-
-    pairs_filtered = 0
-    missing: set[str] = set()
-    for link, neighbors in adjacency.items():
-        a = body_by_name.get(link)
-        if a is None:
-            missing.add(link)
-            continue
-        rel = UsdPhysics.FilteredPairsAPI.Apply(a).CreateFilteredPairsRel()
-        existing = set(rel.GetTargets())
-        for nb in neighbors:
-            b = body_by_name.get(nb)
-            if b is None:
-                missing.add(nb)
-                continue
-            if b.GetPath() not in existing:
-                rel.AddTarget(b.GetPath())
-                existing.add(b.GetPath())
-                pairs_filtered += 1
-
-    stage.GetRootLayer().Save()
-
-    print(
-        f"[scene_utils] self-collision: filtered {pairs_filtered} adjacent link pairs "
-        f"across {len(body_by_name)} robot bodies in {edit_usd_path.name}"
-        + (f"; skipped {len(missing)} merged/absent links" if missing else ""),
-        flush=True,
-    )
 
 
 def _generate_scaled_table_urdfs(
@@ -1424,7 +1229,6 @@ def _convert_urdf_to_usd(
     *,
     fix_base: bool,
     self_collision: bool | None = None,
-    replace_cylinders_with_capsules: bool = False,
     joint_drive=None,
 ) -> str:
     converter_asset_path = _prepare_urdf_for_isaacsim(asset_path, usd_work_dir)
@@ -1435,7 +1239,6 @@ def _convert_urdf_to_usd(
         fix_base=fix_base,
         merge_fixed_joints=True,
         make_instanceable=False,
-        replace_cylinders_with_capsules=replace_cylinders_with_capsules,
         joint_drive=joint_drive,
     )
     if self_collision is not None:
@@ -1450,14 +1253,6 @@ def _convert_urdf_to_usd(
 
 
 
-def _robot_joint_drive_cfg():
-    # DriveAPI prims must exist for ImplicitActuator runtime gains to land.
-    return UrdfConverterCfg.JointDriveCfg(
-        drive_type="force", target_type="position",
-        gains=UrdfConverterCfg.JointDriveCfg.PDGainsCfg(stiffness=0.0, damping=0.0),
-    )
-
-
 def _bake_usd(
     raw_usd_path: str,
     bake_root: Path,
@@ -1466,6 +1261,7 @@ def _bake_usd(
     props: dict | None = None,
     apply_physx_articulation: bool = False,
     collision_enabled: bool | None = None,
+    replace_cylinders_with_capsules: bool = False,
 ) -> str:
     """Copy raw USD into bake_root/baked_subdir and pre-author physics props.
 
@@ -1526,6 +1322,10 @@ def _bake_usd(
                 continue
             _set_usd_attr(prim, attr_name, val, vtypes[vtype_str])
         if prim.HasAPI(UsdPhysics.CollisionAPI):
+            # Importer 3 dropped the URDF flag. The USD shapes share height,
+            # radius and axis, so only the collision prim needs a new type.
+            if replace_cylinders_with_capsules and prim.GetTypeName() == "Cylinder":
+                prim.SetTypeName("Capsule")
             px = PhysxSchema.PhysxCollisionAPI(prim) or PhysxSchema.PhysxCollisionAPI.Apply(prim)
             px.CreateContactOffsetAttr().Set(_CONTACT_OFFSET)
             px.CreateRestOffsetAttr().Set(_REST_OFFSET)
@@ -1548,7 +1348,7 @@ def apply_physx_material_properties(env) -> None:
 
     Follows Isaac Lab's large-scale randomization path: avoid post-spawn USD
     relationship authoring and per-clone material prims. Must run after
-    ``DirectRLEnv`` starts the simulator and ``root_physx_view`` exists.
+    ``DirectRLEnv`` starts the simulator and ``root_view`` exists.
     """
     assets_cfg = env.cfg.assets
     if not assets_cfg.modify_asset_frictions:
@@ -1563,7 +1363,7 @@ def apply_physx_material_properties(env) -> None:
         [float(assets_cfg.finger_tip_friction), float(assets_cfg.finger_tip_friction), 0.0],
         dtype=torch.float32, device="cpu",
     )
-    env_ids = torch.arange(env.num_envs, dtype=torch.int64, device="cpu")
+    env_ids = wp.from_torch(torch.arange(env.num_envs, dtype=torch.int32, device="cpu"))
 
     dr = env.cfg.domain_randomization
     n_buckets = int(dr.friction_n_buckets)
@@ -1572,8 +1372,8 @@ def apply_physx_material_properties(env) -> None:
     ft_active = (ft_lo, ft_hi) != (1.0, 1.0)
     obj_active = (obj_lo, obj_hi) != (1.0, 1.0)
 
-    robot_view = env.robot.root_physx_view
-    robot_materials = robot_view.get_material_properties()
+    robot_view = env.robot.root_view
+    robot_materials = wp.to_torch(robot_view.get_material_properties())
     robot_materials[:] = default
 
     fingertip_mask = torch.zeros(robot_view.max_shapes, dtype=torch.bool, device="cpu")
@@ -1604,13 +1404,13 @@ def apply_physx_material_properties(env) -> None:
             robot_materials[:, ft_indices, 0] = per_env_ft.unsqueeze(-1)
             robot_materials[:, ft_indices, 1] = per_env_ft.unsqueeze(-1)
 
-    robot_view.set_material_properties(robot_materials, env_ids)
+    robot_view.set_material_properties(wp.from_torch(robot_materials), env_ids)
 
     for name in ("table", "object", "goal_viz", "hole"):
         if not hasattr(env, name):
             continue
-        view = getattr(env, name).root_physx_view
-        materials = view.get_material_properties()
+        view = getattr(env, name).root_view
+        materials = wp.to_torch(view.get_material_properties())
         materials[:] = default
         if name == "object" and obj_active:
             obj_base = float(assets_cfg.object_friction)
@@ -1619,7 +1419,7 @@ def apply_physx_material_properties(env) -> None:
             per_env_obj = bucket_vals[bucket_idx]  # (N_envs,)
             materials[:, :, 0] = per_env_obj.unsqueeze(-1)
             materials[:, :, 1] = per_env_obj.unsqueeze(-1)
-        view.set_material_properties(materials, env_ids)
+        view.set_material_properties(wp.from_torch(materials), env_ids)
 
     _log_scene_step(t0, "applied PhysX material properties")
 
@@ -1630,9 +1430,11 @@ def apply_physx_material_properties(env) -> None:
 
 def _materialize_env_prims(env) -> None:
     stage = get_current_stage()
-    for env_path in env.scene.env_prim_paths:
-        if not stage.GetPrimAtPath(env_path).IsValid():
-            stage.DefinePrim(env_path, "Xform")
+    # DirectRLEnv creates only env_0 in Lab 3. Place every root at its grid origin.
+    origins = env.scene.env_origins.cpu().tolist()
+    for env_path, origin in zip(env.scene.env_prim_paths, origins):
+        root = stage.DefinePrim(env_path, "Xform")
+        sim_utils.standardize_xform_ops(root, translation=tuple(origin))
 
 
 def _build_object_scale_tensor(env, object_scales_normalized, num_object_usds: int) -> None:
@@ -1640,19 +1442,14 @@ def _build_object_scale_tensor(env, object_scales_normalized, num_object_usds: i
     object_prim_paths = find_matching_prim_paths("/World/envs/env_.*/Object")
     if len(object_prim_paths) != num_envs:
         raise RuntimeError(
-            f"Expected {num_envs} Object prims after MultiUsdFileCfg spawn, "
+            f"Expected {num_envs} Object prims after MultiAssetSpawnerCfg spawn, "
             f"got {len(object_prim_paths)}. Cloner-drop bug may have returned."
         )
 
-    env._object_scale_per_env = torch.zeros(num_envs, 3, device=env.device, dtype=torch.float32)
-    env._object_asset_index_per_env = torch.zeros(num_envs, device=env.device, dtype=torch.long)
-    for source_idx, obj_path in enumerate(object_prim_paths):
-        env_id = int(obj_path.rsplit("/", 2)[-2].removeprefix("env_"))
-        asset_index = source_idx % num_object_usds
-        env._object_scale_per_env[env_id] = torch.tensor(
-            object_scales_normalized[asset_index], device=env.device, dtype=torch.float32,
-        )
-        env._object_asset_index_per_env[env_id] = asset_index
+    # Match the explicit round-robin assignment in build_rigid_object_cfg.
+    env._object_asset_index_per_env = torch.arange(num_envs, device=env.device) % num_object_usds
+    scales = torch.as_tensor(object_scales_normalized, device=env.device, dtype=torch.float32)
+    env._object_scale_per_env = scales[env._object_asset_index_per_env]
 
 
 def setup_scene(env) -> None:
@@ -1700,12 +1497,12 @@ def setup_scene(env) -> None:
 
     object_raw_usds = [
         _convert_urdf_to_usd(
-            str(urdf), usd_work_dir, fix_base=False, replace_cylinders_with_capsules=True,
+            str(urdf), usd_work_dir, fix_base=False,
         )
         for urdf in urdf_paths
     ]
     object_usd_paths = [
-        _bake_usd(usd, bake_root, "object", props=dict(
+        _bake_usd(usd, bake_root, "object", replace_cylinders_with_capsules=True, props=dict(
             kinematic_enabled=False, disable_gravity=False,
             max_depenetration_velocity=1000.0, articulation_enabled=False,
         ))
@@ -1718,17 +1515,8 @@ def setup_scene(env) -> None:
         for usd in object_raw_usds
     ]
 
-    robot_converted_usd = _convert_urdf_to_usd(
-        assets_cfg.robot_urdf, usd_work_dir,
-        fix_base=True, self_collision=True,
-        joint_drive=_robot_joint_drive_cfg(),
-    )
-    # Isaac Gym enables all robot self-collisions then masks adjacent links; mirror
-    # that by authoring FilteredPairsAPI for the adjacent_links.py pairs before the
-    # bake (PhysX additionally auto-filters directly-jointed parent/child links).
-    _apply_self_collision_filters(robot_converted_usd)
     robot_usd_path = _bake_usd(
-        robot_converted_usd,
+        str(Path(assets_cfg.robot_usd).resolve()),
         bake_root, "robot",
         props=dict(
             disable_gravity=True, max_depenetration_velocity=1000.0,
@@ -1739,7 +1527,7 @@ def setup_scene(env) -> None:
     )
     # Table USD(s). When table_scale_range_x/y are non-trivial and
     # table_scale_num_variants > 1, pre-bake N scaled URDF variants and pass
-    # them as a list to RigidObject — Isaac Lab's MultiUsdFileCfg cycles
+    # them as a list to RigidObject — build_rigid_object_cfg cycles
     # through the list, giving each env one of the variants. Z scale is held
     # at 1.0 so the table surface height matches the policy's expectation.
     scale_range_x = tuple(float(v) for v in getattr(assets_cfg, "table_scale_range_x", (1.0, 1.0)))
@@ -1797,14 +1585,21 @@ def setup_scene(env) -> None:
     env.robot = Articulation(build_robot_articulation_usd_cfg(
         robot_usd_path,
         start_arm_higher=getattr(env.cfg.reset, "start_arm_higher", False),
+        contact_reports=assets_cfg.robot_contact_reports,
     ))
-    env.table = RigidObject(build_rigid_object_cfg("/World/envs/env_.*/Table", table_usd_paths))
-    env.object = RigidObject(build_rigid_object_cfg("/World/envs/env_.*/Object", object_usd_paths))
-    env.goal_viz = RigidObject(build_rigid_object_cfg("/World/envs/env_.*/GoalViz", goalviz_usd_paths))
+    env.table = RigidObject(build_rigid_object_cfg("Table", table_usd_paths, env.scene.env_prim_paths))
+    env.object = RigidObject(build_rigid_object_cfg("Object", object_usd_paths, env.scene.env_prim_paths))
+    env.goal_viz = RigidObject(build_rigid_object_cfg("GoalViz", goalviz_usd_paths, env.scene.env_prim_paths))
     _log_scene_step(setup_t0, "spawned robot/table/object/goalviz")
 
     # 5. Ground plane + dome light (global, outside env_*).
-    spawn_ground_plane(prim_path="/World/ground", cfg=GroundPlaneCfg())
+    # A local collision plane keeps headless runs independent of the remote grid USD.
+    from pxr import UsdGeom, UsdPhysics
+
+    ground = UsdGeom.Plane.Define(get_current_stage(), "/World/ground")
+    ground.CreateAxisAttr("Z")
+    UsdPhysics.CollisionAPI.Apply(ground.GetPrim())
+    env.scene.filter_collisions(global_prim_paths=["/World/ground"])
     light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
     light_cfg.func("/World/Light", light_cfg)
 

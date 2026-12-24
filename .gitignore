@@ -232,3 +232,6 @@ videos/
 outputs/
 evals_isaacsim/
 evals/
+
+# Local Isaac Lab 3 Docker runtime
+.lab3/

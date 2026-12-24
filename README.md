@@ -50,46 +50,45 @@ simtoolreal
 
 # Installation
 
-The recommended setup runs SimToolReal in **Isaac Sim** (via Isaac Lab, Python 3.11, pip-installable): see the [IsaacSim Installation](docs/isaacsim_installation.md) documentation.
+The Isaac Sim backend targets **Isaac Lab 3.0 + Isaac Sim 6.2** with Python 3.12 and Kit PhysX.
+Follow the [Docker setup guide](docs/isaacsim_installation.md) before running the examples.
+The launcher reuses the local RevoLab image. Run `scripts/lab3.sh --setup` once and export `ACCEPT_EULA=Y` after accepting NVIDIA's license.
 
-The legacy **Isaac Gym** environment (Python 3.8, manual binary download) is covered in the [IsaacGym Installation](docs/isaacgym_installation.md) documentation. The two environments live in separate venvs (`.venv_isaacsim` and `.venv`) and can coexist.
+The [Isaac Gym setup](docs/isaacgym_installation.md) remains separate and uses Python 3.8.
 
 # Quick Start
 
 Run all commands from the repository root. Most commands accept `--help` to list available options.
 
-## 1. Download the Pretrained Policy
+## 1. Choose a policy
+
+Isaac Lab uses the [Tianji M6 right arm and optimized REVO3 right hand](assets/tianji/README.md) with 140 MX fingertip samples.
+
+The original 29-action KUKA/SHARPA checkpoint is for legacy Isaac Gym. The new 28-action task requires a Tianji policy. The following command downloads the legacy policy.
 
 ```
-python download_pretrained_policy.py
+scripts/lab3.sh python download_pretrained_policy.py
 ```
 
 This downloads `config.yaml` and `model.pth` into `pretrained_policy/`.
 
 ## 2. Interactive Evaluation on DexToolBench
 
-Launch the web-based interactive demo (default `http://localhost:8080`): pick a tool category, object instance, and task from the dropdown menus, then load the environment and run episodes.
+The interactive demo uses the legacy Isaac Gym setup and the pretrained KUKA/SHARPA policy. For Tianji, use the numerical evaluation below.
 
-```
-.venv_isaacsim/bin/python dextoolbench/eval_interactive_isaacsim.py \
---config-path pretrained_policy/config.yaml \
---checkpoint-path pretrained_policy/model.pth
-```
-
-On the Isaac Gym setup, run `dextoolbench/eval_interactive_isaacgym.py` (same arguments) from the `.venv` environment instead.
+On the Isaac Gym setup, run `dextoolbench/eval_interactive_isaacgym.py` with the legacy weights from `pretrained_policy/`.
 
 https://github.com/user-attachments/assets/58eb188b-662c-4190-8148-29710c9eb20f
 
 ## 3. Train a Policy
 
-We recommend training in Isaac Sim. Training logs are tracked with [Weights & Biases](https://wandb.ai/); run `wandb login` before launching:
+We recommend training in Isaac Sim. Training logs are tracked with [Weights & Biases](https://wandb.ai/); export `WANDB_API_KEY` before launching, or omit the W&B flags for local training.
 
 ```
-.venv_isaacsim/bin/python isaacsimenvs/train.py \
+scripts/lab3.sh python isaacsimenvs/train.py \
 --task Isaacsimenvs-SimToolReal-Direct-v0 \
 --agent rl_games_sapg_cfg_entry_point \
 --headless \
---capture_viewer \
 --wandb_activate \
 --wandb_project <project> \
 --wandb_entity <entity> \
@@ -97,9 +96,7 @@ env.scene.num_envs=24576 \
 agent.params.config.expl_coef_block_size=4096
 ```
 
-`--capture_viewer` periodically uploads an interactive 3D rollout viewer to W&B (pose-only, no cameras) so you can visually check the policy during training.
-
-To finetune from a checkpoint, add `--checkpoint pretrained_policy/model.pth --checkpoint_load_mode weights` (`resume` also restores the optimizer state). If you run out of GPU memory, reduce `env.scene.num_envs` and `expl_coef_block_size` together (`num_envs / expl_coef_block_size` is the SAPG block count — keep it at 6).
+To finetune from a checkpoint, add `--checkpoint "$CHECKPOINT" --checkpoint_load_mode weights` (`resume` also restores the optimizer state). If you run out of GPU memory, reduce `env.scene.num_envs` and `expl_coef_block_size` together (`num_envs / expl_coef_block_size` is the SAPG block count — keep it at 6).
 
 ### Isaac Gym (legacy)
 
@@ -131,7 +128,7 @@ with non-default Hydra configurations.
 Evaluate a policy numerically on all 24 DexToolBench combinations:
 
 ```
-.venv_isaacsim/bin/python dextoolbench/run_all_evals_isaacsim.py
+scripts/lab3.sh python dextoolbench/run_all_evals_isaacsim.py --policy-dir outputs/tianji_policy
 ```
 
 (Isaac Gym variant: `python dextoolbench/run_all_evals_isaacgym.py`.)

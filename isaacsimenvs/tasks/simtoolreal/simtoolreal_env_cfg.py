@@ -32,9 +32,15 @@ all DirectRLEnv hooks raise NotImplementedError. Phases B–H populate them.
 
 from __future__ import annotations
 
-from isaaclab.envs import DirectRLEnvCfg, ViewerCfg
+from simtoolreal_shared.tianji import (
+    GOAL_MAX, GOAL_MIN, GOAL_STEP_LIMIT, JOINT_NAMES_CANONICAL, ROBOT_USD, TABLE_CENTER_Z, TABLE_Y,
+)
+
+from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.scene import InteractiveSceneCfg
-from isaaclab.sim import PhysxCfg, SimulationCfg
+from isaaclab.sim import SimulationCfg
+from isaaclab.visualizers import VisualizerCfg
+from isaaclab_physx.physics import PhysxCfg
 from isaaclab.utils import configclass
 
 
@@ -54,14 +60,12 @@ from isaaclab.utils import configclass
 
 @configclass
 class AssetsCfg:
-    robot_urdf: str = (
-        "assets/urdf/kuka_sharpa_description/iiwa14_left_sharpa_adjusted_restricted.urdf"
-    )
+    robot_usd: str = ROBOT_USD
+    robot_contact_reports: bool = False
     table_urdf: str = "assets/urdf/table_narrow.urdf"
     # Per-env scale ranges applied to the table mesh at scene-build time.
     # Sampled independently per env: sx ~ U(table_scale_range_x), sy ~ U(table_scale_range_y).
-    # Z is held at 1.0 so the table surface height stays at table_reset_z (which the
-    # policy was trained to expect). Default (1, 1) means no scaling (legacy behavior).
+    # Z is held at 1.0 so the surface stays 15 cm above the table origin. Default (1, 1) means no scaling (legacy behavior).
     table_scale_range_x: tuple[float, float] = (1.0, 1.0)
     table_scale_range_y: tuple[float, float] = (1.0, 1.0)
     # Number of pre-baked USD variants spanning the scale range. Per env Isaac Lab
@@ -231,10 +235,7 @@ class StudentObsCfg:
     # The URDF importer attaches the visual-origin xform (e.g.
     # `<origin xyz="0 0 0.38"/>` on a table) at the `/box/visuals` level;
     # targeting the rigid body root collapses across that xform and the
-    # raycaster places the geometry at z=0 instead. For the iiwa+sharpa
-    # articulation we use `.*` to pick up every link's `/visuals` child —
-    # the MultiMeshRayCaster creates a view that tracks each matched prim's
-    # world pose independently, so articulation joints update per step.
+    # raycaster places the geometry at z=0 instead.
     raycast_dynamic_prim_exprs: tuple[str, ...] = (
         "/World/envs/env_.*/Table/box/visuals",
         "/World/envs/env_.*/Hole/hole/visuals",
@@ -244,13 +245,7 @@ class StudentObsCfg:
         # `/visuals` group; multi-link URDFs (fabrica) match each link's
         # `/visuals` group independently, which is what we want.
         "/World/envs/env_.*/Object/.*/visuals",
-        # iiwa arm + sharpa hand link visuals. Explicit prefixes (not a
-        # broad `/Robot/.*/visuals`) so the parser doesn't try to make
-        # rigid-body views for non-link prims like `/Robot/Looks` /
-        # `/Robot/joints` (those stall sensor init for several minutes
-        # with PhysX retries before timing out).
-        "/World/envs/env_.*/Robot/iiwa14_link_.*/visuals",
-        "/World/envs/env_.*/Robot/left_.*/visuals",
+        "/World/envs/env_.*/Robot/Geometry/.*/visuals",
     )
     # Rays that don't intersect any mesh return max_distance (instead of NaN)
     # when `depth_clipping_behavior == "max"`. Keep at the rasterizer's default
@@ -359,27 +354,28 @@ class RewardCfg:
 class ResetCfg:
     """Initial-state distribution + goal sampling (sampled at every reset)."""
 
-    # Initial object pose noise
-    reset_position_noise_x: float = 0.1
-    reset_position_noise_y: float = 0.1
-    reset_position_noise_z: float = 0.02
+    # Tabletop half-widths for validated pickups, plus vertical release noise
+    reset_position_noise_x: float = 0.2375
+    reset_position_noise_y: float = 0.20
+    reset_position_noise_z: float = 0.005
+    # External fixed poses keep the legacy (x, y, z, qw, qx, qy, qz) order.
     fixed_start_pose: tuple[float, float, float, float, float, float, float] | None = None
 
     # Joint state noise on reset
-    reset_dof_pos_random_interval_arm: float = 0.1
+    reset_dof_pos_random_interval_arm: float = 0.02
     reset_dof_pos_random_interval_fingers: float = 0.1
     reset_dof_vel_random_interval: float = 0.5
 
-    # Offset the default arm pose (joint 2 -10deg, joint 4 +10deg) — matches
-    # the gym env's startArmHigher, used for DexToolBench evaluation.
+    # Use the higher palm-down pose for DexToolBench evaluation.
     start_arm_higher: bool = False
 
-    # Table reset geometry
-    table_reset_z: float = 0.38
+    # Root heights in metres. The object starts 6 cm above the surface.
+    table_reset_y: float = TABLE_Y
+    table_reset_z: float = TABLE_CENTER_Z
     table_reset_z_range: float = 0.01
-    table_object_z_offset: float = 0.25
+    table_object_z_offset: float = 0.21
     # Per-env XY position noise applied at reset (uniform half-widths in m).
-    # Default (0, 0) keeps the table centered on the env origin (legacy behavior).
+    # Default (0, 0) keeps the nominal table position.
     table_reset_xy_range_m: tuple[float, float] = (0.0, 0.0)
     # Per-env yaw noise applied at reset (uniform half-width in degrees about z).
     # Default 0.0 preserves the identity quat (legacy behavior).
@@ -387,10 +383,10 @@ class ResetCfg:
 
     # Goal sampling
     goal_sampling_type: str = "delta"  # "delta" | "absolute"
-    delta_goal_distance: float = 0.1
-    delta_rotation_degrees: float = 90.0
-    target_volume_mins: tuple[float, float, float] = (-0.35, -0.2, 0.6)
-    target_volume_maxs: tuple[float, float, float] = (0.35, 0.2, 0.95)
+    delta_goal_distance: float = GOAL_STEP_LIMIT
+    delta_rotation_degrees: float = 180.0
+    target_volume_mins: tuple[float, float, float] = GOAL_MIN
+    target_volume_maxs: tuple[float, float, float] = GOAL_MAX
     target_volume_region_scale: float = 1.0
 
     # Debug only — when set, every reset writes this exact env-local pose
@@ -518,7 +514,8 @@ def _default_sim_cfg() -> SimulationCfg:
         dt=1.0 / 120.0,
         render_interval=2,
         gravity=(0.0, 0.0, -9.81),
-        physx=PhysxCfg(
+        default_visualizer_cfg=VisualizerCfg(eye=(0.65, -0.65, 1.39), lookat=(0.0, 0.30, 0.81)),
+        physics=PhysxCfg(
             solver_type=1,  # 1 = TGS (matches legacy)
             min_position_iteration_count=8,
             max_position_iteration_count=8,
@@ -546,40 +543,19 @@ class SimToolRealEnvCfg(DirectRLEnvCfg):
     # --- DirectRLEnvCfg required fields ---
     decimation: int = 2  # 2 physics substeps per policy step
     episode_length_s: float = 10.0  # 600 policy steps * 2 * (1/120) = 10s
-    action_space: int = 29  # 7-DOF IIWA + 22-DOF SHARPA hand
+    action_space: int = len(JOINT_NAMES_CANONICAL)
     # Obs/state sizes are derived from obs.obs_list / obs.state_list at env init.
     # Placeholder keeps the configclass instantiable before the env computes the
     # final spaces.
-    observation_space: int = 140
-    state_space: int = 140
+    observation_space: int = 137
+    state_space: int = 159
 
     # --- Isaac Lab base fields ---
     sim: SimulationCfg = _default_sim_cfg()
-    # Viewer is the camera DirectRLEnv.render('rgb_array') captures from. One
-    # render product (omni.replicator) is lazily allocated at this prim path
-    # on first render() call — single buffer, num_envs-independent. eye/lookat
-    # are world-frame; with replicate_physics=False the central env sits near
-    # world origin at large num_envs, so framing the table/robot here works.
-    viewer: ViewerCfg = ViewerCfg(
-        eye=(0.5, -1.5, 1.2),
-        lookat=(0.0, 0.4, 0.5),
-        resolution=(640, 480),
-    )
     scene: InteractiveSceneCfg = InteractiveSceneCfg(
-        # Validated from-scratch training scale. Smaller counts must stay
-        # divisible by the SAPG expl_coef_block_size (4096).
         num_envs=24576,
         env_spacing=1.2,
-        # Per-env distinct USDs (MultiUsdFileCfg) require:
-        #  - replicate_physics=False so PhysX parses each env as its own
-        #    subtree (otherwise variants collapse into a single template;
-        #    Isaac Lab also emits a hard warning — see
-        #    isaaclab/scene/interactive_scene.py).
-        #  - clone_in_fabric=False so the cloner replicates env_0 into the
-        #    USD stage (not just Fabric). MultiUsdFileCfg's spawner resolves
-        #    the regex prim_path via find_matching_prim_paths, which only
-        #    sees USD prims; with clone_in_fabric=True env_1..env_{N-1}
-        #    exist only in Fabric and the multi-asset spawn lands in env_0.
+        # Lab 3 authors distinct USDs per environment at explicit spawn paths.
         replicate_physics=False,
         clone_in_fabric=False,
     )

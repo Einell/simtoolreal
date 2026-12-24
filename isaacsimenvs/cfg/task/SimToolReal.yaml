@@ -3,9 +3,9 @@
 # -----------------------------------------------------------------------------
 decimation: 2
 episode_length_s: 10.0
-action_space: 29
+action_space: 28
 # observation_space / state_space are computed in SimToolRealEnv.__init__ from
-# obs.obs_list / obs.state_list (see Phase D). Configclass defaults (140/140)
+# obs.obs_list / obs.state_list (see Phase D). Configclass defaults (137/159)
 # act only as transient placeholders before __init__ overwrites them.
 
 # -----------------------------------------------------------------------------
@@ -15,7 +15,7 @@ sim:
   dt: 0.00833333333   # 1/120
   render_interval: 2
   gravity: [0.0, 0.0, -9.81]
-  physx:
+  physics:
     solver_type: 1                     # 1 = TGS (matches legacy)
     min_position_iteration_count: 8
     max_position_iteration_count: 8
@@ -32,11 +32,7 @@ sim:
 scene:
   num_envs: 24576
   env_spacing: 1.2
-  # Both must be false for MultiUsdFileCfg to spawn per-env distinct
-  # handle_head USDs: replicate_physics=false makes PhysX parse each env
-  # as its own subtree; clone_in_fabric=false makes the cloner land env
-  # prims in the USD stage (not just Fabric), so the multi-asset
-  # spawner's find_matching_prim_paths sees env_1..env_{N-1}.
+  # Each environment gets its own object and goal USD in the stage.
   replicate_physics: false
   clone_in_fabric: false
 
@@ -44,7 +40,7 @@ scene:
 # 3) assets — URDFs, procedural-generation knobs, static per-material frictions
 # -----------------------------------------------------------------------------
 assets:
-  robot_urdf: "assets/urdf/kuka_sharpa_description/iiwa14_left_sharpa_adjusted_restricted.urdf"
+  robot_usd: "assets/tianji/usd/TianjiRevo3Right.usdc"
   table_urdf: "assets/urdf/table_narrow.urdf"
 
   object_name: "handle_head_primitives"
@@ -102,24 +98,26 @@ reward:
 # 6) reset — initial-state distribution + goal sampling
 # -----------------------------------------------------------------------------
 reset:
-  reset_position_noise_x: 0.1
-  reset_position_noise_y: 0.1
-  reset_position_noise_z: 0.02
+  reset_position_noise_x: 0.2375
+  reset_position_noise_y: 0.20
+  reset_position_noise_z: 0.005
   fixed_start_pose: null
 
-  reset_dof_pos_random_interval_arm: 0.1
+  reset_dof_pos_random_interval_arm: 0.02
   reset_dof_pos_random_interval_fingers: 0.1
   reset_dof_vel_random_interval: 0.5
 
-  table_reset_z: 0.38
+  table_reset_y: 0.08
+  table_reset_z: 0.65  # 0.80 m surface
   table_reset_z_range: 0.01
-  table_object_z_offset: 0.25
+  table_object_z_offset: 0.21  # from table centre
 
   goal_sampling_type: delta           # "delta" | "absolute"
-  delta_goal_distance: 0.1
-  delta_rotation_degrees: 90.0
-  target_volume_mins: [-0.35, -0.2, 0.6]
-  target_volume_maxs: [0.35, 0.2, 0.95]
+  delta_goal_distance: 0.40  # per-axis bound for successive goals
+  delta_rotation_degrees: 180.0
+  # Object centre above the tabletop, in metres from the environment origin.
+  target_volume_mins: [-0.2375, -0.12, 0.87]
+  target_volume_maxs: [0.2375, 0.28, 1.50]
   target_volume_region_scale: 1.0
 
 # -----------------------------------------------------------------------------

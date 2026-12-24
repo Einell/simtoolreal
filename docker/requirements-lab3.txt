@@ -1,0 +1,9 @@
+# Additional runtime packages to revolab3:snapshot. Install with --no-deps.
+yourdfpy==0.0.60
+tyro==0.9.35
+shtab==1.14.2
+typeguard==4.7.0
+imageio-ffmpeg==0.6.0
+moviepy==1.0.3
+decorator==4.4.2
+proglog==0.1.12

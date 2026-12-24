@@ -51,13 +51,17 @@ def compute_terminations(env) -> tuple[torch.Tensor, torch.Tensor]:
         env.episode_length_buf[goal_reset_ids] = 0
 
     # Termination causes.
-    object_z_local = env.object.data.root_pos_w[:, 2] - env_origins[:, 2]
+    object_z_local = env.object.data.root_pos_w.torch[:, 2] - env_origins[:, 2]
     fall = object_z_local < 0.1
 
     if term_cfg.max_consecutive_successes > 0:
         max_successes_reached = env._successes >= term_cfg.max_consecutive_successes
     else:
         max_successes_reached = torch.zeros_like(fall)
+
+    # A completed finite sequence must not keep paying for the last goal.
+    if env.cfg.reset.fixed_trajectory_file and env.cfg.reset.fixed_goal_pose is None:
+        max_successes_reached |= env._traj_step >= env._fixed_traj_pos.shape[1]
 
     hand_far = env._curr_fingertip_distances.max(dim=-1).values > 1.5
 

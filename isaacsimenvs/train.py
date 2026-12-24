@@ -1,9 +1,9 @@
 """Train an isaacsimenvs task with our vendored rl_games.
 
 Pipeline:
-    argparse (--task, --agent, AppLauncher, wandb/video flags)
+    argparse (--task, --agent, launcher, wandb/video flags)
         ↓
-    AppLauncher (boots Kit; must precede any isaaclab.* import — see CLAUDE.md)
+    launch_simulation (Isaac Sim PhysX)
         ↓
     @hydra_task_config_with_yaml  (configclass defaults ← task YAML overlay ← Hydra CLI)
         ↓
@@ -17,8 +17,8 @@ Pipeline:
 CLI shape:
     python isaacsimenvs/train.py \
         --task Isaacsimenvs-SimToolReal-Direct-v0 \
-        --agent rl_games_sapg_cfg_entry_point \   # or rl_games_cfg_entry_point
-        --headless --capture_viewer \
+        --agent rl_games_sapg_cfg_entry_point \
+        --headless \
         --wandb_activate --wandb_project X --wandb_name Y \
         env.scene.num_envs=4096 \
         agent.params.config.max_epochs=200 \
@@ -30,12 +30,12 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
 import sys
 
 
 def main() -> None:
-    from isaaclab.app import AppLauncher
+    from isaaclab.app import add_launcher_args, launch_simulation
+    from isaaclab_physx.physics import PhysxCfg
 
     parser = argparse.ArgumentParser(description="Train isaacsimenvs task via rl_games.")
     # --- Task/agent selection ---
@@ -58,7 +58,7 @@ def main() -> None:
     parser.add_argument("--rl_device", default="cuda:0")
     parser.add_argument("--sim_device", default="cuda:0")
     # --- Video ---
-    parser.add_argument("--capture_video", action="store_true", help="Attach recording camera; implies --enable_cameras")
+    parser.add_argument("--capture_video", action="store_true", help="Record the Kit viewport")
     parser.add_argument("--video_interval", type=int, default=10)
     parser.add_argument("--video_capture_frames", type=int, default=120)
     parser.add_argument("--video_fps", type=int, default=30)
@@ -92,18 +92,23 @@ def main() -> None:
     parser.add_argument("--wandb_tags", nargs="*", default=[])
     parser.add_argument("--wandb_notes", default="")
     parser.add_argument("--wandb_logcode_dir", default="")
-    # --- AppLauncher flags (--headless, --enable_cameras, etc.) ---
-    AppLauncher.add_app_launcher_args(parser)
+    # Preserve the legacy CLI flag. Lab 3 defaults to headless without --viz kit.
+    parser.add_argument("--headless", action="store_true")
+    add_launcher_args(parser)
     args_cli, hydra_args = parser.parse_known_args()
 
-    # Recording a video requires cameras even if user forgot --enable_cameras.
+    # Enable Kit rendering before constructing the video recorder.
     if args_cli.capture_video:
         args_cli.enable_cameras = True
 
     # Hand the leftover key=value tokens to Hydra via sys.argv.
     sys.argv = [sys.argv[0]] + hydra_args
 
-    app = AppLauncher(args_cli).app
+    with launch_simulation(PhysxCfg(), args_cli):
+        train(args_cli)
+
+
+def train(args_cli: argparse.Namespace) -> None:
 
     # 2. Safe to import isaaclab-backed modules now.
     import gymnasium as gym
@@ -130,31 +135,25 @@ def main() -> None:
         # seed. Previously only rl_games saw the agent seed override.
         env_cfg.seed = int(agent_cfg["params"]["seed"])
 
-        # render_mode="rgb_array" makes DirectRLEnv.render() lazily create a
-        # single omni.replicator render_product at cfg.viewer.cam_prim_path —
-        # one buffer, num_envs-independent. The custom attach_record_camera
-        # path we used before created a Camera sensor and called sim.reset()
-        # *after* env init, which momentarily doubled the PhysX scene state
-        # (~400 GB at 24576 envs) and OOM'd the slurm cgroup. The Lab-
-        # canonical pattern is render_mode + gym.wrappers.RecordVideo (see
-        # IsaacLab tests/test_record_video.py).
-        env = gym.make(
-            args_cli.task,
-            cfg=env_cfg,
-            render_mode="rgb_array" if args_cli.capture_video else None,
-        )
-
         if args_cli.capture_video:
             from pathlib import Path
 
-            video_folder = str(Path(hydra_run_dir) / "videos")
-            env = gym.wrappers.RecordVideo(
-                env,
-                video_folder=video_folder,
-                step_trigger=lambda step: step % args_cli.video_interval == 0,
+            from isaaclab.envs.utils.video_recorder_cfg import VideoRecorderCfg
+            from isaaclab_visualizers.kit import KitVisualizerCfg
+
+            camera = env_cfg.sim.default_visualizer_cfg
+            env_cfg.sim.visualizer_cfgs = [
+                KitVisualizerCfg(eye=camera.eye, lookat=camera.lookat, origin_type="env", headless=True)
+            ]
+            env_cfg.video_recorders = [VideoRecorderCfg(
+                source="visualizer:kit",
+                output_dir=str(Path(hydra_run_dir) / "videos"),
+                video_interval=args_cli.video_interval,
                 video_length=args_cli.video_capture_frames,
-                disable_logger=True,
-            )
+                fps=args_cli.video_fps,
+            )]
+
+        env = gym.make(args_cli.task, cfg=env_cfg)
 
         if args_cli.capture_viewer:
             from pathlib import Path
@@ -212,6 +211,8 @@ def main() -> None:
         agent_cfg["params"]["config"]["device"] = args_cli.rl_device
         agent_cfg["params"]["config"]["device_name"] = args_cli.rl_device
 
+        # RlPlayer expects a resolved "train" section alongside the checkpoint.
+        OmegaConf.save({"train": agent_cfg}, f"{hydra_run_dir}/policy_config.yaml")
         runner.load(agent_cfg)
         runner.reset()
         runner.run(
@@ -223,13 +224,9 @@ def main() -> None:
             }
         )
 
-    run()
+        env.close()
 
-    # Kit shutdown hangs (per CLAUDE.md + isaacsim_conversion/distill.py).
-    del app
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0)
+    run()
 
 
 if __name__ == "__main__":

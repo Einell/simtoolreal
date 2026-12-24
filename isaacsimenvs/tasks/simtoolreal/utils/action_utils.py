@@ -123,7 +123,8 @@ def apply_wrench_dr(env) -> None:
             env._object_forces *= active_f
             env._object_torques *= active_f
 
-    env.object.set_external_force_and_torque(
+    env.object.permanent_wrench_composer.reset()
+    env.object.permanent_wrench_composer.add_forces_and_torques_index(
         forces=env._object_forces,
         torques=env._object_torques,
         is_global=True,

@@ -61,7 +61,7 @@ class SimToolRealEnv(DirectRLEnv):
 
     def _apply_action(self) -> None:
         # Called decimation times per policy step; idempotent.
-        self.robot.set_joint_position_target(self._cur_targets)
+        self.robot.actuators.target_command.set_position_index(value=self._cur_targets)
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         update_tolerance_curriculum(self)

@@ -5,14 +5,14 @@ Clone of ``dextoolbench/eval_isaacgym.py`` (Isaac Gym) running on
 URDF + task trajectory, rolls the policy for N episodes, and writes the same
 ``eval.json`` schema (avg_goal_pct / avg_time_sec / per-episode lists).
 
-Run inside the Isaac Sim venv:
+Run from the repository root:
 
-    OMNI_KIT_ACCEPT_EULA=YES .venv_isaacsim/bin/python dextoolbench/eval_isaacsim.py \\
+    scripts/lab3.sh python dextoolbench/eval_isaacsim.py \\
         --object_category hammer \\
         --object_name claw_hammer \\
         --task_name swing_down \\
-        --config_path pretrained_policy/config.yaml \\
-        --checkpoint_path pretrained_policy/model.pth \\
+        --config_path outputs/tianji_policy/config.yaml \\
+        --checkpoint_path outputs/tianji_policy/model.pth \\
         --num_episodes 10 \\
         --output_dir evals_isaacsim/hammer/claw_hammer/swing_down
 """
@@ -24,7 +24,8 @@ import json
 import tempfile
 from pathlib import Path
 
-from isaaclab.app import AppLauncher
+from isaaclab.app import add_launcher_args, launch_simulation
+from isaaclab_physx.physics import PhysxCfg
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,8 +51,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--object_category", required=True)
     parser.add_argument("--object_name", required=True)
     parser.add_argument("--task_name", required=True)
-    parser.add_argument("--config_path", default=str(REPO_ROOT / "pretrained_policy/config.yaml"))
-    parser.add_argument("--checkpoint_path", default=str(REPO_ROOT / "pretrained_policy/model.pth"))
+    parser.add_argument("--config_path", default=str(REPO_ROOT / "outputs/tianji_policy/config.yaml"))
+    parser.add_argument("--checkpoint_path", default=str(REPO_ROOT / "outputs/tianji_policy/model.pth"))
     parser.add_argument("--output_dir", default=None)
     parser.add_argument("--num_episodes", type=int, default=1)
     parser.add_argument("--downsample_factor", type=int, default=1,
@@ -63,18 +64,6 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Always use the default table URDF regardless of category.")
     parser.add_argument("--rl_device", default="cuda")
     return parser
-
-
-def _launch_app():
-    parser = _build_parser()
-    AppLauncher.add_app_launcher_args(parser)
-    args = parser.parse_args()
-    args.headless = True
-    app = AppLauncher(args).app
-    return app, args
-
-
-_app, _args = _launch_app()
 
 
 def _write_isaac_trajectory(goals_xyzw: list[list[float]], out_dir: Path) -> str:
@@ -89,8 +78,15 @@ def _write_isaac_trajectory(goals_xyzw: list[list[float]], out_dir: Path) -> str
 
 
 def main() -> None:
-    args = _args
+    parser = _build_parser()
+    add_launcher_args(parser)
+    args = parser.parse_args()
+    args.headless = True
+    with launch_simulation(PhysxCfg(), args):
+        evaluate(args)
 
+
+def evaluate(args: argparse.Namespace) -> None:
     import gymnasium as gym
     import numpy as np
     import torch
@@ -99,6 +95,7 @@ def main() -> None:
     from isaacsimenvs.tasks.simtoolreal.simtoolreal_env_cfg import SimToolRealEnvCfg
     from deployment.rl_player import RlPlayer
     from dextoolbench.objects import NAME_TO_OBJECT
+    from simtoolreal_shared.tianji import DEXTOOLBENCH_TABLE_Y, align_dextoolbench_trajectory
 
     # --- Object + trajectory ---
     obj = NAME_TO_OBJECT[args.object_name]
@@ -109,7 +106,7 @@ def main() -> None:
     assert trajectory_path.exists(), f"Trajectory file not found: {trajectory_path}"
     with open(trajectory_path) as f:
         traj_data = json.load(f)
-    traj_data["start_pose"][2] += args.z_offset
+    align_dextoolbench_trajectory(traj_data, args.z_offset)
     traj_data["goals"] = traj_data["goals"][:: args.downsample_factor]
     n_goals = len(traj_data["goals"])
 
@@ -135,7 +132,7 @@ def main() -> None:
     rs.reset_dof_pos_random_interval_arm = 0.0
     rs.reset_dof_pos_random_interval_fingers = 0.0
     rs.reset_dof_vel_random_interval = 0.0
-    rs.table_reset_z = 0.38
+    rs.table_reset_y = DEXTOOLBENCH_TABLE_Y
     rs.table_reset_z_range = 0.0
     rs.start_arm_higher = True
     # gym start_pose is (x,y,z, qx,qy,qz,qw); cfg wants (x,y,z, qw,qx,qy,qz).
@@ -229,12 +226,7 @@ def main() -> None:
             )
         print(f"[eval] wrote {output_dir / 'eval.json'}")
 
-    import os
-    import sys
-    # Skip Kit teardown (it hangs); os._exit makes cleanup moot.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0)
+    env.close()
 
 
 if __name__ == "__main__":

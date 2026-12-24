@@ -7,14 +7,14 @@ from pathlib import Path
 
 import torch
 
-from isaaclab.utils.math import random_orientation
+from simtoolreal_shared.tianji import goal_spacing
 
 from .action_utils import sample_log_uniform
-from .goal_sampling import sample_absolute_goal_pose, sample_delta_goal_pose
+from .goal_sampling import Workspace
 from .obs_utils import KEYPOINT_CORNERS, NUM_FINGERTIPS
 from .scene_utils import (
     ARM_JOINT_REGEX,
-    FINGERTIP_BODY_REGEX,
+    FINGERTIP_LINK_NAMES,
     HAND_JOINT_REGEX,
     JOINT_NAMES_CANONICAL,
     PALM_BODY_NAME,
@@ -32,9 +32,9 @@ def allocate_state_buffers(env) -> None:
 
     # --- Joint/body id caches ---
     env._arm_joint_ids = env.robot.find_joints(ARM_JOINT_REGEX)[0]      # 7
-    env._hand_joint_ids = env.robot.find_joints(HAND_JOINT_REGEX)[0]     # 22
+    env._hand_joint_ids = env.robot.find_joints(HAND_JOINT_REGEX)[0]     # 21
     env._palm_body_id = env.robot.find_bodies(PALM_BODY_NAME)[0][0]
-    env._fingertip_body_ids = env.robot.find_bodies(FINGERTIP_BODY_REGEX)[0]  # 5
+    env._fingertip_body_ids = [env.robot.data.body_names.index(name) for name in FINGERTIP_LINK_NAMES]
     assert len(env._fingertip_body_ids) == NUM_FINGERTIPS
 
     # Convert between Lab parser order and canonical policy order.
@@ -49,11 +49,11 @@ def allocate_state_buffers(env) -> None:
         device=env.device, dtype=torch.long,
     )
 
-    limits = env.robot.data.joint_pos_limits  # (N, num_joints, 2), Lab order
+    limits = env.robot.data.joint_pos_limits.torch  # (N, num_joints, 2), Lab order
 
     # Canonical-order limits for normalizing joint_pos observations.
-    env._joint_lower_canon = limits[0, :, 0][env._perm_lab_to_canon]  # (29,)
-    env._joint_upper_canon = limits[0, :, 1][env._perm_lab_to_canon]  # (29,)
+    env._joint_lower_canon = limits[0, :, 0][env._perm_lab_to_canon]  # (28,)
+    env._joint_upper_canon = limits[0, :, 1][env._perm_lab_to_canon]  # (28,)
 
     # Lab-order limits for action target clamping.
     env._arm_lower = limits[:, env._arm_joint_ids, 0]
@@ -124,7 +124,7 @@ def allocate_state_buffers(env) -> None:
         (env.num_envs,), init_z, device=env.device
     )
 
-    # --- Per-env table surface z (randomized in _reset_table_pose) ---
+    # --- Per-env table centre z (randomized in _reset_table_pose) ---
     env._table_z_per_env = torch.full(
         (env.num_envs,), env.cfg.reset.table_reset_z, device=env.device
     )
@@ -158,7 +158,7 @@ def allocate_state_buffers(env) -> None:
     ).to(env.device)
     env._object_forces = torch.zeros(env.num_envs, 1, 3, device=env.device)
     env._object_torques = torch.zeros(env.num_envs, 1, 3, device=env.device)
-    env._object_mass = env.object.data.default_mass[:, 0:1].to(env.device)  # (N, 1)
+    env._object_mass = env.object.data.body_mass.torch[:, 0:1].to(env.device)  # (N, 1)
 
     # --- Step-shared caches populated by compute_intermediate_values (Phase F) ---
     env._keypoints_max_dist = torch.zeros(env.num_envs, device=env.device)
@@ -172,6 +172,14 @@ def allocate_state_buffers(env) -> None:
         env.num_envs, dtype=torch.bool, device=env.device
     )
 
+    # External evaluation files and explicitly fixed poses keep their own coordinates.
+    cfg = env.cfg.reset
+    bundled = Path(__file__).resolve().parents[1] / "data/simtoolreal_trajectories_n1000_k10_seed0.json"
+    if cfg.fixed_start_pose is None or (cfg.fixed_goal_pose is None and (
+        not cfg.fixed_trajectory_file or Path(cfg.fixed_trajectory_file).resolve() == bundled
+    )):
+        env._workspace = Workspace(env.cfg, env._object_urdf_paths, env.device)
+
     # --- Fixed-trajectory pool (trajectory_count ablation) ---
     # Loaded once at init from the JSON file. Different runs share the same
     # file and pick the first N via cfg.reset.fixed_trajectory_count
@@ -181,7 +189,13 @@ def allocate_state_buffers(env) -> None:
         with open(path) as f:
             payload = json.load(f)
         all_pos = torch.tensor(payload["pos"], device=env.device, dtype=torch.float32)
-        all_quat = torch.tensor(payload["quat_wxyz"], device=env.device, dtype=torch.float32)
+        # Existing trajectory files and fixed pose configs are scalar-first.
+        all_quat = torch.tensor(payload["quat_wxyz"], device=env.device, dtype=torch.float32).roll(-1, dims=-1)
+        # The bundled random pool predates Tianji. Map its normalized samples
+        # once, leaving recorded DexToolBench and user-specified poses intact.
+        if path.resolve() == bundled and cfg.fixed_goal_pose is None:
+            mapped = env._workspace.map_pool(all_pos, all_quat, payload["metadata"])
+            all_pos, all_quat = mapped[..., :3], mapped[..., 3:]
         n_total = all_pos.shape[0]
         n_take = env.cfg.reset.fixed_trajectory_count or n_total
         if n_take > n_total:
@@ -200,9 +214,9 @@ def allocate_state_buffers(env) -> None:
 def _randomize_robot_dof_state(env, env_ids: torch.Tensor) -> None:
     """Reset DOF state and seed previous targets from the reset pose."""
     cfg = env.cfg.reset
-    default_pos = env.robot.data.default_joint_pos[env_ids]  # (n, num_dofs)
-    lower = env.robot.data.joint_pos_limits[env_ids, :, 0]
-    upper = env.robot.data.joint_pos_limits[env_ids, :, 1]
+    default_pos = env.robot.data.default_joint_pos.torch[env_ids]  # (n, num_dofs)
+    lower = env.robot.data.joint_pos_limits.torch[env_ids, :, 0]
+    upper = env.robot.data.joint_pos_limits.torch[env_ids, :, 1]
 
     reset_scale = torch.zeros_like(default_pos)
     reset_scale[:, env._arm_joint_ids] = cfg.reset_dof_pos_random_interval_arm
@@ -215,7 +229,8 @@ def _randomize_robot_dof_state(env, env_ids: torch.Tensor) -> None:
         cfg.reset_dof_vel_random_interval,
     )
 
-    env.robot.write_joint_state_to_sim(joint_pos, joint_vel, env_ids=env_ids)
+    env.robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
+    env.robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
     env._prev_targets[env_ids] = joint_pos
     env._cur_targets[env_ids] = joint_pos
 
@@ -239,6 +254,7 @@ def _reset_table_pose(env, env_ids: torch.Tensor) -> None:
     env._table_z_per_env[env_ids] = table_z
 
     pos_local = torch.zeros(n, 3, device=env.device)
+    pos_local[:, 1] = cfg.table_reset_y
     pos_local[:, 2] = table_z
 
     # XY position noise — per-env independent uniform half-widths.
@@ -247,7 +263,7 @@ def _reset_table_pose(env, env_ids: torch.Tensor) -> None:
         rx = torch.empty(n, device=env.device).uniform_(-xy_range[0], xy_range[0])
         ry = torch.empty(n, device=env.device).uniform_(-xy_range[1], xy_range[1])
         pos_local[:, 0] = rx
-        pos_local[:, 1] = ry
+        pos_local[:, 1] += ry
 
     # Yaw noise — sample uniform [-r, r] degrees, build a z-axis rotation quat.
     yaw_range_deg = float(cfg.table_reset_yaw_range_deg)
@@ -259,14 +275,14 @@ def _reset_table_pose(env, env_ids: torch.Tensor) -> None:
         half = yaw_rad * 0.5
         w = torch.cos(half)
         z = torch.sin(half)
-        quat = torch.stack([w, torch.zeros_like(w), torch.zeros_like(w), z], dim=-1)
+        quat = torch.stack([torch.zeros_like(w), torch.zeros_like(w), z, w], dim=-1)
     else:
         quat = torch.tensor(
-            [1.0, 0.0, 0.0, 0.0], device=env.device, dtype=torch.float32
+            [0.0, 0.0, 0.0, 1.0], device=env.device, dtype=torch.float32
         ).unsqueeze(0).expand(n, -1)
 
     pose = torch.cat([pos_local + env_origins, quat], dim=-1)
-    env.table.write_root_pose_to_sim(pose, env_ids=env_ids)
+    env.table.write_root_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
 
 def _reset_object_pose(env, env_ids: torch.Tensor) -> None:
     """Reset object pose and lifted-reward reference height."""
@@ -277,31 +293,24 @@ def _reset_object_pose(env, env_ids: torch.Tensor) -> None:
     if cfg.fixed_start_pose is not None:
         fixed = torch.as_tensor(cfg.fixed_start_pose, device=env.device, dtype=torch.float32)
         pos_local = fixed[:3].unsqueeze(0).expand(n, -1)
-        quat = fixed[3:].unsqueeze(0).expand(n, -1)
+        quat = fixed[3:].roll(-1).unsqueeze(0).expand(n, -1)
     else:
-        noise = torch.empty(n, 3, device=env.device).uniform_(-1.0, 1.0)
-        pos_local = torch.stack(
-            (
-                noise[:, 0] * cfg.reset_position_noise_x,
-                noise[:, 1] * cfg.reset_position_noise_y,
-                env._table_z_per_env[env_ids]
-                + cfg.table_object_z_offset
-                + noise[:, 2] * cfg.reset_position_noise_z,
-            ),
-            dim=-1,
-        )
-        quat = random_orientation(n, device=env.device)
+        pickup = env._workspace.pickup(env_ids, env._object_asset_index_per_env[env_ids])
+        dz = torch.empty(n, device=env.device).uniform_(-cfg.reset_position_noise_z, cfg.reset_position_noise_z)
+        z = env._table_z_per_env[env_ids] + cfg.table_object_z_offset + dz
+        pos_local = torch.cat((pickup[:, :2], z[:, None]), dim=-1)
+        quat = pickup[:, 2:]
 
     pose = torch.cat([pos_local + env_origins, quat], dim=-1)
-    env.object.write_root_pose_to_sim(pose, env_ids=env_ids)
-    env.object.write_root_velocity_to_sim(
-        torch.zeros(n, 6, device=env.device), env_ids=env_ids
+    env.object.write_root_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
+    env.object.write_root_velocity_to_sim_index(
+        root_velocity=torch.zeros(n, 6, device=env.device), env_ids=env_ids
     )
 
     env._object_init_z[env_ids] = pos_local[:, 2]
 
 
-def _reset_goal_pose(env, env_ids: torch.Tensor, mode: str) -> None:
+def _reset_goal_pose(env, env_ids: torch.Tensor, *, initial: bool) -> None:
     """Resample the goal pose and write it to GoalViz."""
     cfg = env.cfg.reset
     n = env_ids.numel()
@@ -310,22 +319,15 @@ def _reset_goal_pose(env, env_ids: torch.Tensor, mode: str) -> None:
     if cfg.fixed_goal_pose is not None:
         fixed = torch.as_tensor(cfg.fixed_goal_pose, device=env.device, dtype=torch.float32)
         new_pos_local = fixed[:3].unsqueeze(0).expand(n, -1)
-        new_quat = fixed[3:].unsqueeze(0).expand(n, -1)
+        new_quat = fixed[3:].roll(-1).unsqueeze(0).expand(n, -1)
         pose = torch.cat([new_pos_local + env_origins, new_quat], dim=-1)
-        env.goal_viz.write_root_pose_to_sim(pose, env_ids=env_ids)
+        env.goal_viz.write_root_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
         return
 
-    # Fixed-trajectory ablation: ignore goal_sampling_type, draw from the
-    # pre-loaded pool. mode acts as the "hard reset vs intra-episode" signal:
-    #   "absolute" → fresh episode → pick new traj_id, reset step to 0
-    #   anything else → intra-episode goal-hit → advance step
-    # The K-th success briefly calls this with step=K (out of bounds) before
-    # max_consecutive_successes terminates the episode; the clamp keeps the
-    # lookup safe — the goal we write is then immediately overwritten by the
-    # full reset.
+    # Fixed sequences advance even when the online sampler is in absolute mode.
     if cfg.fixed_trajectory_file:
         K = env._fixed_traj_pos.shape[1]
-        if mode == "absolute":
+        if initial:
             n_traj = env._fixed_traj_pos.shape[0]
             env._traj_id[env_ids] = torch.randint(
                 0, n_traj, (n,), device=env.device, dtype=torch.long,
@@ -339,34 +341,13 @@ def _reset_goal_pose(env, env_ids: torch.Tensor, mode: str) -> None:
         new_pos_local = env._fixed_traj_pos[traj_id, step_clamped]
         new_quat = env._fixed_traj_quat[traj_id, step_clamped]
         pose = torch.cat([new_pos_local + env_origins, new_quat], dim=-1)
-        env.goal_viz.write_root_pose_to_sim(pose, env_ids=env_ids)
+        env.goal_viz.write_root_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
         return
 
-    if mode == "delta":
-        prev_pos_local = env.goal_viz.data.root_pos_w[env_ids] - env_origins
-        prev_quat = env.goal_viz.data.root_quat_w[env_ids]
-        new_pos_local, new_quat = sample_delta_goal_pose(
-            prev_pos=prev_pos_local,
-            prev_quat_wxyz=prev_quat,
-            delta_distance=cfg.delta_goal_distance,
-            delta_rotation_degrees=cfg.delta_rotation_degrees,
-            mins=cfg.target_volume_mins,
-            maxs=cfg.target_volume_maxs,
-            scale=cfg.target_volume_region_scale,
-        )
-    elif mode == "absolute":
-        new_pos_local, new_quat = sample_absolute_goal_pose(
-            mins=cfg.target_volume_mins,
-            maxs=cfg.target_volume_maxs,
-            scale=cfg.target_volume_region_scale,
-            n_envs=n,
-            device=env.device,
-        )
-    else:
-        raise ValueError(f"unknown goal sampling mode: {mode}")
-
+    gap = goal_spacing(env._current_success_tolerance, env.cfg.reward.keypoint_scale)
+    new_pos_local, new_quat = env._workspace.sample(env_ids, initial, cfg.goal_sampling_type, gap)
     pose = torch.cat([new_pos_local + env_origins, new_quat], dim=-1)
-    env.goal_viz.write_root_pose_to_sim(pose, env_ids=env_ids)
+    env.goal_viz.write_root_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
 
 
 def _clear_goal_trackers(env, env_ids: torch.Tensor) -> None:
@@ -378,7 +359,7 @@ def _clear_goal_trackers(env, env_ids: torch.Tensor) -> None:
 def reset_goal_trackers(env, env_ids: torch.Tensor) -> None:
     """Clear per-goal trackers and sample the next goal."""
     _clear_goal_trackers(env, env_ids)
-    _reset_goal_pose(env, env_ids, mode=env.cfg.reset.goal_sampling_type)
+    _reset_goal_pose(env, env_ids, initial=False)
 
 
 def reset_env_state(env, env_ids: torch.Tensor) -> None:
@@ -388,7 +369,7 @@ def reset_env_state(env, env_ids: torch.Tensor) -> None:
     _randomize_robot_dof_state(env, env_ids)
     _reset_table_pose(env, env_ids)
     _reset_object_pose(env, env_ids)
-    _reset_goal_pose(env, env_ids, mode="absolute")  # full reset → always absolute
+    _reset_goal_pose(env, env_ids, initial=True)
 
     env._prev_episode_successes[env_ids] = env._successes[env_ids]
 

@@ -1617,12 +1617,16 @@ class ContinuousA2CBase(A2CBase):
                     self.writer.add_histogram('auxiliary_stats/off_policy_contrib', np.array(extra_infos['off_policy_contrib']), frame)
                     self.writer.add_histogram('auxiliary_stats/on_policy_contrib', np.array(extra_infos['on_policy_contrib']), frame)
 
-                    on_policy_grads = torch.stack(extra_infos['on_policy_grads'])
-                    off_policy_grads = torch.stack(extra_infos['off_policy_grads'])
+                    # Without separate backward passes the off-policy gradients
+                    # are zero placeholders, so their cosine similarity is undefined.
+                    if os.getenv('LOG_OFF_POLICY_GRADS'):
+                        on_grads = torch.stack(extra_infos['on_policy_grads'])
+                        off_grads = torch.stack(extra_infos['off_policy_grads'])
+                        similarity = torch.cosine_similarity(on_grads, off_grads, dim=-1).mean()
+                        norm_ratio = off_grads.norm(dim=-1).mean() / on_grads.norm(dim=-1).mean().clamp_min(1e-8)
+                        self.writer.add_scalar('auxiliary_stats/off_on_grad_similarity', similarity, frame)
+                        self.writer.add_scalar('auxiliary_stats/off_on_relative_grad_norms', norm_ratio, frame)
 
-                    self.writer.add_scalar('auxiliary_stats/off_on_grad_similarity', torch.cosine_similarity(on_policy_grads, off_policy_grads).diag().mean(),frame)
-                    self.writer.add_scalar('auxiliary_stats/off_on_relative_grad_norms', torch.norm(off_policy_grads, dim=-1).mean()/torch.norm(on_policy_grads, dim=-1).mean(), frame)
-                    
                     if extra_infos['mb_intr_rewards'] is not None:
                         if hasattr(self, 'intr_coef_block_size'):
                             for bl in range(self.num_actors // self.intr_coef_block_size):
